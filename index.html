@@ -95,6 +95,36 @@
     font-size: 12px; font-family: inherit; color: var(--ink);
   }
 
+  /* 密码框 + 内置「小眼睛」显隐切换 */
+  .pw-field { position: relative; display: block; }
+  .pw-field input { padding-right: 34px !important; }
+  .pw-toggle {
+    position: absolute; right: 5px; top: 50%; transform: translateY(-50%);
+    width: 24px; height: 24px; padding: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: transparent; border: none; border-radius: 6px;
+    color: var(--muted); cursor: pointer;
+    transition: color .15s ease, background .15s ease;
+  }
+  .pw-toggle:hover { color: var(--ink); background: rgba(255,255,255,0.08); }
+  .pw-toggle svg { width: 16px; height: 16px; }
+  .pw-toggle .eye-off { display: none; }
+  .pw-toggle.is-visible .eye-open { display: none; }
+  .pw-toggle.is-visible .eye-off { display: inline; }
+
+  /* 演示模式：顶部低调开关 + 隐藏冗长日志 */
+  .header-top { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  .demo-toggle {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; color: var(--muted); cursor: pointer;
+    user-select: none; opacity: 0.65; transition: opacity .15s ease;
+    white-space: nowrap;
+  }
+  .demo-toggle:hover { opacity: 1; }
+  .demo-toggle input { width: 13px; height: 13px; accent-color: var(--accent); cursor: pointer; margin: 0; }
+  body.demo-mode .card.log,
+  body.demo-mode #diagCard { display: none; }
+
   .pill {
     display: inline-block; padding: 3px 10px; border-radius: 999px;
     font-size: 12px; font-weight: 600;
@@ -345,7 +375,12 @@
 <body>
   <div class="wrap">
     <header>
-      <h1>麦克风响度监测</h1>
+      <div class="header-top">
+        <h1>麦克风响度监测</h1>
+        <label class="demo-toggle" title="隐藏长串日志，录屏画面更干净">
+          <input id="demoModeChk" type="checkbox" /> 演示模式
+        </label>
+      </div>
       <p>基于 <code>loudness-worklet</code>（ITU-R BS.1770-5）· Short-term Loudness 每 0.5 s 输出 · 最近 60 s 响度快照的 L90 滑动窗口</p>
     </header>
 
@@ -409,7 +444,7 @@
       <pre id="log">等待开始…</pre>
     </section>
 
-    <section class="card">
+    <section class="card" id="diagCard">
       <details>
         <summary>麦克风实际生效配置（track.getSettings()，仅标准约束字段）</summary>
         <pre id="diag">—</pre>
@@ -424,7 +459,7 @@
             <input id="apiKeyInput" type="password" placeholder="sk-..." autocomplete="off" spellcheck="false" />
           </label>
           <label class="ctrl dbg-slider">Workspace ID
-            <input id="wsIdInput" type="text" placeholder="业务空间 ID（华北2北京）" autocomplete="off" spellcheck="false" />
+            <input id="wsIdInput" type="password" placeholder="业务空间 ID（华北2北京）" autocomplete="off" spellcheck="false" />
           </label>
           <div class="dbg-row"><span>模型</span><b id="dbgModel">—</b></div>
           <div class="dbg-row"><span>分类调用</span><b id="dbgApi">未调用</b></div>
@@ -435,7 +470,7 @@
             <input id="pushTokenInput" type="password" placeholder="在 pushplus.plus 获取的 token" autocomplete="off" spellcheck="false" />
           </label>
           <label class="ctrl dbg-slider">群组编码（topic，可选）
-            <input id="pushTopicInput" type="text" placeholder="群组编码，填了则推送给全组成员" autocomplete="off" spellcheck="false" />
+            <input id="pushTopicInput" type="password" placeholder="群组编码，填了则推送给全组成员" autocomplete="off" spellcheck="false" />
           </label>
           <div class="push-test">
             <button id="pushTestBtn" type="button">测试推送</button>
@@ -529,6 +564,9 @@ let lastJudgeAt = 0;
 let candidateCount = 0;
 let cooldownUntil = 0;              // performance.now() 时间戳
 let lastAlarmAt = 0;
+
+// ---------- 演示模式（仅影响 UI 展示，不影响任何判定/推送逻辑）----------
+let demoMode = false;
 
 // ---------- 推送 / 倒计时 / 无警告超时 状态 ----------
 const PUSHPLUS_TITLE = "宿舍睡眠守护";     // 系统通知与微信推送的统一标题
@@ -727,14 +765,28 @@ function drawChart(l90) {
 }
 
 /* ---------- 输出（日志 + 控制台）---------- */
+// 演示模式脱敏：隐藏敏感串、超长 Base64 与过长行，仅用于界面展示
+function sanitizeForDemo(text) {
+  if (!demoMode) return text;
+  let out = String(text);
+  const secrets = [apiKey, workspaceId, pushplusToken, pushplusTopic]
+    .filter((v) => typeof v === "string" && v.length >= 3);
+  for (const s of secrets) out = out.split(s).join("••••••");
+  out = out.replace(/(data:audio\/[^;]+;base64,)[A-Za-z0-9+/=]+/g, "$1…");
+  out = out.replace(/[A-Za-z0-9+/=]{80,}/g, (m) => `[长串省略 ${m.length} 字符]`);
+  if (out.length > 160) out = out.slice(0, 160) + "…";
+  return out;
+}
+
 function logLine(text) {
   const node = $("log");
+  const display = sanitizeForDemo(text);
   const lines = (node.textContent === "等待开始…" ? "" : node.textContent)
     .split("\n").filter(Boolean);
-  lines.push(text);
+  lines.push(display);
   if (lines.length > 24) lines.shift();
   node.textContent = lines.join("\n");
-  console.log("[loudness]", text);
+  console.log("[loudness]", display);
 }
 
 function hhmmssms() {
@@ -800,12 +852,13 @@ function alarmState() {
 
 function judgeLog(text) {
   const node = $("judgeLog");
+  const display = sanitizeForDemo(text);
   const lines = (node.textContent === "等待开始…" ? "" : node.textContent)
     .split("\n").filter(Boolean);
-  lines.push(`${hhmmssms()}  ${text}`);
+  lines.push(`${hhmmssms()}  ${display}`);
   if (lines.length > 30) lines.shift();
   node.textContent = lines.join("\n");
-  console.log("[judge]", text);
+  console.log("[judge]", display);
 }
 
 function fmtMsLeft(ms) {
@@ -1568,6 +1621,55 @@ $("apiKeyInput").addEventListener("input", (e) => {
 $("wsIdInput").addEventListener("input", (e) => {
   workspaceId = e.target.value.trim();
   localStorage.setItem("dashscope_workspace_id", workspaceId);
+});
+
+/* ---------- 密码框「小眼睛」显隐切换（纯展示，不影响取值）---------- */
+const EYE_SVG = `
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path class="eye-open" d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
+    <circle class="eye-open" cx="12" cy="12" r="3"/>
+    <path class="eye-off" d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/>
+    <line class="eye-off" x1="1" y1="1" x2="23" y2="23"/>
+  </svg>`;
+document.querySelectorAll('.dbg-slider input[type="password"]').forEach((input) => {
+  if (input.parentElement && input.parentElement.classList.contains("pw-field")) return;
+  const wrap = document.createElement("span");
+  wrap.className = "pw-field";
+  input.parentNode.insertBefore(wrap, input);
+  wrap.appendChild(input);
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "pw-toggle";
+  btn.title = "显示";
+  btn.setAttribute("aria-label", "显示或隐藏内容");
+  btn.innerHTML = EYE_SVG;
+  wrap.appendChild(btn);
+  // 仅切换 type；.value 在 password/text 两种模式下完全一致，不影响任何读取与请求
+  btn.addEventListener("click", () => {
+    const show = input.type === "password";
+    input.type = show ? "text" : "password";
+    btn.classList.toggle("is-visible", show);
+    btn.title = show ? "隐藏" : "显示";
+    input.focus({ preventScroll: true });
+  });
+});
+
+/* ---------- 演示模式：隐藏冗长日志 + 脱敏（仅 UI，不影响逻辑）---------- */
+{
+  const savedDemo = localStorage.getItem("demo_mode") === "1";
+  demoMode = savedDemo;
+  $("demoModeChk").checked = savedDemo;
+  document.body.classList.toggle("demo-mode", savedDemo);
+}
+$("demoModeChk").addEventListener("change", (e) => {
+  demoMode = e.target.checked;
+  localStorage.setItem("demo_mode", demoMode ? "1" : "0");
+  document.body.classList.toggle("demo-mode", demoMode);
+  // 开启演示模式时，清掉已有日志中的敏感/冗长内容，画面立即干净
+  if (demoMode) {
+    $("log").textContent = "等待开始…";
+    $("judgeLog").textContent = "等待开始…";
+  }
 });
 
 // 敏感度偏移：实时改变动态阈值

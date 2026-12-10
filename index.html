@@ -1,0 +1,1593 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>麦克风响度监测 · Short-term Loudness + L90 滑动窗口</title>
+<script type="importmap">
+{
+  "imports": {
+    "loudness-worklet": "https://cdn.jsdelivr.net/npm/loudness-worklet/+esm"
+  }
+}
+</script>
+<style>
+  :root {
+    /* 夜间睡眠主题：柔和深色 + 困意紫 */
+    --bg: #0c0f1f;
+    --bg-top: #151938;
+    --card: rgba(30, 34, 64, 0.62);
+    --card-solid: #1a1f3d;
+    --ink: #e8ebf7;
+    --muted: #9aa3c7;
+    --line: rgba(255, 255, 255, 0.09);
+    --accent: #9b8df0;
+    --accent-strong: #7c6cf0;
+    --accent-soft: #c3baf7;
+    --l90: #f0b35a;
+    --ok: #5dd6a8;
+    --warn: #f0b35a;
+    --danger: #f28ba0;
+    --shadow: 0 12px 44px rgba(0, 0, 0, 0.5);
+    --radius: 16px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", Roboto, Helvetica, Arial, sans-serif;
+    background:
+      radial-gradient(1200px 500px at 18% -8%, rgba(124, 108, 240, 0.20), transparent 60%),
+      radial-gradient(900px 520px at 100% 0%, rgba(93, 214, 168, 0.08), transparent 55%),
+      linear-gradient(180deg, var(--bg-top) 0%, var(--bg) 380px);
+    background-attachment: fixed;
+    color: var(--ink);
+    min-height: 100vh;
+  }
+  .wrap {
+    max-width: 1340px;
+    margin: 0 auto;
+    padding: 30px 24px 56px;
+  }
+  /* 左右两大块：Grid 分列；左列 minmax(0,1fr) 防止内容撑破列宽导致覆盖右列 */
+  .layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 360px;
+    gap: 22px;
+    align-items: start;
+    margin-top: 22px;
+  }
+  .main-col {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .main-col .card { margin-top: 0; }
+  /* 右侧面板：sticky 但自身限高 + 内部滚动，绝不撑破页面、绝不遮挡左列 */
+  .debug-panel {
+    position: sticky;
+    top: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    max-height: calc(100vh - 40px);
+    overflow-y: auto;
+    padding-right: 4px;
+    min-width: 0;
+  }
+  .debug-panel .card { margin: 0; padding: 16px 18px; }
+  .debug-panel h3 { margin: 0 0 10px; font-size: 14px; }
+  .dbg-row {
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 13px; color: var(--muted); padding: 5px 0;
+    border-bottom: 1px dashed rgba(255, 255, 255, 0.08);
+  }
+  .dbg-row:last-child { border-bottom: none; }
+  .dbg-row b { color: var(--ink); font-variant-numeric: tabular-nums; font-weight: 600; }
+  .dbg-slider { flex-direction: column; align-items: stretch; gap: 6px; margin: 6px 0 10px; }
+  .dbg-slider input[type="range"] { width: 100%; }
+  .dbg-slider input[type="password"],
+  .dbg-slider input[type="text"] {
+    width: 100%; box-sizing: border-box; padding: 7px 9px;
+    border: 1px solid var(--line); border-radius: 8px;
+    background: rgba(255, 255, 255, 0.04);
+    font-size: 12px; font-family: inherit; color: var(--ink);
+  }
+
+  .pill {
+    display: inline-block; padding: 3px 10px; border-radius: 999px;
+    font-size: 12px; font-weight: 600;
+  }
+  .pill-idle { background: rgba(255,255,255,0.08); color: var(--muted); }
+  .pill-candidate { background: rgba(240,179,90,0.18); color: var(--warn); }
+  .pill-alarm { background: rgba(242,139,160,0.18); color: var(--danger); }
+  .pill-cooldown { background: rgba(155,141,240,0.18); color: var(--accent-soft); }
+  .pill-live { background: rgba(93,214,168,0.16); color: var(--ok); }
+  .pill-off { background: rgba(255,255,255,0.05); color: #7c84a8; }
+
+  /* 通用按钮配色（toast 用） */
+  .btn-primary { background: var(--accent-strong); color: #fff; }
+  .btn-primary:hover { background: var(--accent); }
+  .btn-ghost { background: rgba(255,255,255,0.08); color: var(--ink); }
+  .btn-ghost:hover { background: rgba(255,255,255,0.16); }
+
+  /* 非遮挡式报警悬浮提示条：固定在右下角，绝不居中遮挡波形图 */
+  .alarm-toast {
+    position: fixed; right: 22px; bottom: 22px; z-index: 40;
+    width: 340px; max-width: calc(100vw - 44px);
+    background: linear-gradient(180deg, rgba(34, 39, 82, 0.97) 0%, rgba(24, 28, 60, 0.97) 100%);
+    border: 1px solid rgba(155, 141, 240, 0.4);
+    border-radius: 16px; padding: 16px 18px 14px;
+    box-shadow: 0 18px 50px rgba(0, 0, 0, 0.55);
+    backdrop-filter: blur(8px);
+    animation: slideUp .3s cubic-bezier(.2,.9,.3,1.1);
+  }
+  .alarm-toast[hidden] { display: none; }
+  .toast-head { display: flex; align-items: center; gap: 10px; }
+  .toast-emoji { font-size: 26px; line-height: 1; }
+  .toast-titles { flex: 1; min-width: 0; }
+  .toast-title { font-size: 14.5px; font-weight: 700; color: var(--ink); }
+  .toast-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  .toast-countdown {
+    min-width: 30px; height: 30px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(242, 139, 160, 0.18); color: var(--danger);
+    font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+  .toast-body {
+    font-size: 13px; color: var(--muted); line-height: 1.6;
+    margin: 9px 0 10px;
+  }
+  .toast-status {
+    font-size: 12px; padding: 6px 10px; border-radius: 8px;
+    background: rgba(255,255,255,0.05); color: var(--muted);
+    margin-bottom: 10px; min-height: 16px;
+  }
+  .toast-status.sending { color: var(--accent-soft); background: rgba(155,141,240,0.14); }
+  .toast-status.done { color: var(--ok); background: rgba(93,214,168,0.14); }
+  .toast-status.error { color: var(--danger); background: rgba(242,139,160,0.14); }
+  .toast-actions { display: flex; gap: 8px; justify-content: flex-end; }
+  .toast-actions button { padding: 7px 14px; font-size: 12.5px; }
+
+  /* 顶部自动停止提示横幅（非遮挡） */
+  .auto-stop-banner {
+    position: fixed; top: 16px; left: 50%; transform: translateX(-50%); z-index: 45;
+    max-width: calc(100vw - 40px);
+    background: linear-gradient(180deg, rgba(93,214,168,0.22), rgba(30,34,64,0.96));
+    border: 1px solid rgba(93,214,168,0.4);
+    color: var(--ink); font-size: 13px;
+    padding: 10px 38px 10px 16px; border-radius: 12px;
+    box-shadow: 0 10px 30px rgba(0,0,0,0.4);
+    animation: slideDown .3s ease;
+  }
+  .auto-stop-banner[hidden] { display: none; }
+  .banner-close {
+    position: absolute; top: 6px; right: 8px; width: 24px; height: 24px;
+    padding: 0; background: transparent; color: var(--muted);
+    border: none; border-radius: 50%; font-size: 16px; line-height: 1; cursor: pointer;
+  }
+  .banner-close:hover { background: rgba(255,255,255,0.1); color: var(--ink); }
+
+  .push-test { margin-top: 8px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .push-test button { padding: 6px 12px; font-size: 12px; }
+  .push-test .push-test-status { font-size: 11.5px; color: var(--muted); }
+
+  @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes slideUp { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: translateY(0); } }
+  @keyframes slideDown { from { opacity: 0; transform: translate(-50%, -12px); } to { opacity: 1; transform: translate(-50%, 0); } }
+  header h1 {
+    font-size: 26px;
+    margin: 0 0 6px;
+    letter-spacing: 0.5px;
+  }
+  header p {
+    margin: 0;
+    color: var(--muted);
+    font-size: 14px;
+  }
+  .card {
+    background: var(--card);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    margin-top: 20px;
+    padding: 20px 22px;
+  }
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  button {
+    font: inherit;
+    font-weight: 600;
+    padding: 10px 20px;
+    border: none;
+    border-radius: 10px;
+    background: var(--accent);
+    color: #fff;
+    cursor: pointer;
+    transition: background .15s ease, transform .05s ease;
+  }
+  button:hover { background: var(--accent-strong); }
+  button:active { transform: translateY(1px); }
+  button.stop { background: var(--danger); }
+  button.stop:hover { background: #e06a82; }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  #status { color: var(--muted); font-size: 14px; }
+  #status.live { color: var(--ok); font-weight: 600; }
+
+  .metrics {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 16px;
+  }
+  .controls {
+    flex-wrap: wrap;
+    row-gap: 10px;
+  }
+  .ctrl {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .ctrl select { font: inherit; padding: 4px 6px; border-radius: 8px; border: 1px solid var(--line); background: var(--card-solid); color: var(--ink); }
+  .ctrl input[type="range"] { width: 140px; }
+  .meter-card { padding: 14px 22px; }
+  .meter {
+    height: 22px;
+    background: rgba(255, 255, 255, 0.07);
+    border-radius: 999px;
+    overflow: hidden;
+    position: relative;
+  }
+  .meter-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, #10b981, #f59e0b 60%, #ef4444 92%);
+    transition: width .06s linear;
+  }
+  .meter-meta {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 6px;
+    font-variant-numeric: tabular-nums;
+  }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.5; }
+  .metric {
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 14px 16px;
+  }
+  .metric label {
+    display: block;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 6px;
+  }
+  .value {
+    font-size: 30px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: .3px;
+  }
+  .unit { font-size: 14px; font-weight: 500; color: var(--muted); margin-left: 4px; }
+
+  .chart-wrap { padding-bottom: 8px; }
+  .chart-wrap svg { width: 100%; height: 320px; display: block; }
+  .legend {
+    display: flex;
+    gap: 18px;
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 8px;
+  }
+  .legend .swatch {
+    display: inline-block;
+    width: 14px; height: 3px;
+    border-radius: 2px;
+    vertical-align: middle;
+    margin-right: 6px;
+  }
+
+  details { color: var(--muted); font-size: 13px; }
+  summary { cursor: pointer; user-select: none; }
+  pre {
+    margin: 10px 0 0;
+    background: #0a0d1c;
+    color: #cdd3ee;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 12px 14px;
+    font-size: 12.5px;
+    line-height: 1.6;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    /* 长行（base64/URL）强制断行，避免撑破 grid 列宽造成覆盖 */
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    font-family: "JetBrains Mono", "Fira Code", Consolas, monospace;
+  }
+  .log h3 { margin: 0 0 8px; font-size: 14px; color: var(--ink); }
+  /* 日志面板：固定 60vh 高度 + 纵向内部滚动，内容再多也不撑大页面 */
+  .log pre,
+  #judgeLog {
+    height: 60vh;
+    max-height: 60vh;
+    overflow-y: auto;
+  }
+  #diag { max-height: 260px; overflow: auto; }
+  @media (max-width: 980px) {
+    .layout { grid-template-columns: 1fr; }
+    .debug-panel {
+      position: static;
+      max-height: none;
+      overflow: visible;
+    }
+    .log pre,
+    #judgeLog { height: 45vh; max-height: 45vh; }
+  }
+  @media (max-width: 700px) {
+    .metrics { grid-template-columns: 1fr; }
+    .value { font-size: 24px; }
+  }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>麦克风响度监测</h1>
+      <p>基于 <code>loudness-worklet</code>（ITU-R BS.1770-5）· Short-term Loudness 每 0.5 s 输出 · 最近 60 s 响度快照的 L90 滑动窗口</p>
+    </header>
+
+    <div class="layout">
+      <div class="main-col">
+    <section class="card controls">
+      <button id="toggleBtn">开始监测</button>
+      <span id="status">未启动</span>
+      <label class="ctrl">设备
+        <select id="deviceSel"><option value="">默认麦克风</option></select>
+      </label>
+      <label class="ctrl">输入增益 <span id="gainVal">1.0</span>×
+        <input id="gainSlider" type="range" min="0" max="20" step="0.1" value="1" />
+      </label>
+      <label class="ctrl"><input id="ecChk" type="checkbox" checked />回声消除</label>
+      <label class="ctrl"><input id="nsChk" type="checkbox" checked />降噪</label>
+      <label class="ctrl"><input id="agcChk" type="checkbox" checked />自动增益</label>
+      <label class="ctrl"><input id="monitorChk" type="checkbox" />监听自己（可能啸叫）</label>
+    </section>
+
+    <section class="card meter-card">
+      <div class="meter"><div id="meterFill" class="meter-fill"></div></div>
+      <div class="meter-meta">
+        <span>原始输入电平（AnalyserNode RMS，经输入增益后）</span>
+        <span id="meterDb">— dBFS</span>
+      </div>
+      <p class="hint">诊断：对着麦克风说话，若这条电平条不动 → 信号没进来（选错设备 / 系统静音 / 浏览器没拿到正确的麦）；若电平条动但 LUFS 不动 → 调大“输入增益”或关闭“自动增益 / 降噪”后重启。</p>
+    </section>
+
+    <section class="card">
+      <div class="metrics">
+        <div class="metric">
+          <label>Momentary Loudness（400 ms，快）</label>
+          <div class="value"><span id="momNum">—</span><span class="unit">LUFS</span></div>
+        </div>
+        <div class="metric">
+          <label>Short-term Loudness（3 s）</label>
+          <div class="value"><span id="stNum">—</span><span class="unit">LUFS</span></div>
+        </div>
+        <div class="metric">
+          <label>L90（最近 60 s 滑动窗口）</label>
+          <div class="value"><span id="l90Num">—</span><span class="unit">LUFS</span></div>
+        </div>
+        <div class="metric">
+          <label>窗口内快照数</label>
+          <div class="value"><span id="cntNum">0</span><span class="unit">/ 120</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card chart-wrap">
+      <svg id="chart" viewBox="0 0 800 320" preserveAspectRatio="none" aria-label="最近 60 秒短窗响度趋势"></svg>
+      <div class="legend">
+        <span><span class="swatch" style="background:var(--accent)"></span>Short-term Loudness（3 s 窗）</span>
+        <span><span class="swatch" style="background:var(--l90)"></span>L90（被超过 90% 时间的响度 ≈ 背景声）</span>
+      </div>
+    </section>
+
+    <section class="card log">
+      <h3>实时输出（每 0.5 s 一条）</h3>
+      <pre id="log">等待开始…</pre>
+    </section>
+
+    <section class="card">
+      <details>
+        <summary>麦克风实际生效配置（track.getSettings()，仅标准约束字段）</summary>
+        <pre id="diag">—</pre>
+      </details>
+    </section>
+      </div><!-- /.main-col -->
+
+      <aside class="debug-panel">
+        <div class="card dbg">
+          <h3>百炼 API</h3>
+          <label class="ctrl dbg-slider">API_KEY
+            <input id="apiKeyInput" type="password" placeholder="sk-..." autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="ctrl dbg-slider">Workspace ID
+            <input id="wsIdInput" type="text" placeholder="业务空间 ID（华北2北京）" autocomplete="off" spellcheck="false" />
+          </label>
+          <div class="dbg-row"><span>模型</span><b id="dbgModel">—</b></div>
+          <div class="dbg-row"><span>分类调用</span><b id="dbgApi">未调用</b></div>
+        </div>
+        <div class="card dbg">
+          <h3>推送通知（PushPlus）</h3>
+          <label class="ctrl dbg-slider">PushPlus Token
+            <input id="pushTokenInput" type="password" placeholder="在 pushplus.plus 获取的 token" autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="ctrl dbg-slider">群组编码（topic，可选）
+            <input id="pushTopicInput" type="text" placeholder="群组编码，填了则推送给全组成员" autocomplete="off" spellcheck="false" />
+          </label>
+          <div class="push-test">
+            <button id="pushTestBtn" type="button">测试推送</button>
+            <span id="pushTestStatus" class="push-test-status">未测试</span>
+          </div>
+          <div class="hint" style="margin-top:8px">报警时 10 秒内未操作将自动推送到微信；填了「群组编码」会推送给该群组所有成员（topic 与好友令牌 to 互斥，不会同时发送）；先尝试直连，被 CORS 拦截时自动走本地代理 <code>/api/pushplus</code>。</div>
+        </div>
+        <div class="card dbg">
+          <h3>状态显示</h3>
+          <div class="dbg-row"><span>监测</span><b id="dbgMonitor">未启动</b></div>
+          <div class="dbg-row"><span>报警状态</span><span id="dbgAlarmPill" class="pill pill-off">正常</span></div>
+          <div class="dbg-row"><span>最近报警</span><b id="dbgLastAlarm">—</b></div>
+          <div class="dbg-row"><span>无警告计时</span><b id="dbgNoWarn">—</b></div>
+        </div>
+        <div class="card dbg">
+          <h3>判定参数</h3>
+          <label class="ctrl dbg-slider">敏感度偏移 <span id="sensVal">10</span> LU
+            <input id="sensSlider" type="range" min="0" max="30" step="1" value="10" />
+          </label>
+          <div class="dbg-row"><span>动态阈值 max(L90+偏移, 下限)</span><b id="dbgThreshold">— LUFS</b></div>
+          <div class="dbg-row"><span>阈值下限 (Floor)</span><b id="dbgFloor">— LUFS</b></div>
+          <div class="dbg-row"><span>当前 L90</span><b id="dbgL90">— LUFS</b></div>
+          <div class="dbg-row"><span>候选事件</span><b id="dbgCandidate">0 / 2</b></div>
+          <div class="dbg-row"><span>距下次判定</span><b id="dbgNextJudge">—</b></div>
+          <div class="dbg-row"><span>冷却剩余</span><b id="dbgCooldown">—</b></div>
+        </div>
+        <div class="card dbg">
+          <h3>判定日志</h3>
+          <pre id="judgeLog">等待开始…</pre>
+        </div>
+      </aside>
+    </div><!-- /.layout -->
+
+    <!-- 非遮挡式报警悬浮提示条：右下角，不遮挡主波形图 -->
+    <div id="alarmToast" class="alarm-toast" hidden>
+      <div class="toast-head">
+        <span class="toast-emoji" id="toastEmoji">🔔</span>
+        <div class="toast-titles">
+          <div class="toast-title" id="toastTitle">检测到可避免噪音</div>
+          <div class="toast-sub" id="toastSub">10 秒后自动推送…</div>
+        </div>
+        <span class="toast-countdown" id="toastCountdown">10</span>
+      </div>
+      <div class="toast-body" id="toastBody">—</div>
+      <div class="toast-status" id="toastStatus">准备推送</div>
+      <div class="toast-actions">
+        <button id="toastCancelBtn" class="btn-ghost" type="button">取消</button>
+        <button id="toastSendBtn" class="btn-primary" type="button">立即发送</button>
+      </div>
+    </div>
+
+    <!-- 30 分钟无警告自动停止：顶部非遮挡横幅 -->
+    <div id="autoStopBanner" class="auto-stop-banner" hidden>
+      <button id="autoStopClose" class="banner-close" type="button" aria-label="关闭">×</button>
+      <span id="autoStopText">环境安静，已连续30分钟无噪音，自动停止监测</span>
+    </div>
+
+<script type="module">
+import LoudnessNode from "loudness-worklet";
+
+// 配置
+const WORKLET_URL = "https://cdn.jsdelivr.net/npm/loudness-worklet/packages/lib/dist/loudness.worklet.js";
+const INTERVAL_SEC = 0.5;   // worklet 推送间隔 = 每 0.5 s 输出一次 Short-term Loudness
+const WINDOW_MS = 60_000;   // 滑动窗口：最近 60 秒
+const FLOOR_LUFS = -144;    // 静音/阈值下限（低于此值记为 -Infinity）
+const CHART_MIN = -100;     // 图表纵轴下限
+const CHART_MAX = 0;        // 图表纵轴上限
+
+// 图表几何（与 viewBox 对应）
+const VB = { w: 800, h: 320, pad: { l: 48, r: 16, t: 18, b: 34 } };
+const plot = {
+  x0: VB.pad.l, x1: VB.w - VB.pad.r,
+  y0: VB.pad.t, y1: VB.h - VB.pad.b,
+};
+
+// 状态
+let audioContext = null, sourceNode = null, loudnessNode = null, mediaStream = null;
+let preGainNode = null, analyserNode = null, muteGainNode = null;
+let rafId = 0;
+let snapshots = [];          // { t: number(ms, performance.now), lufs: number }
+let isRunning = false;
+
+// ---------- 判定逻辑状态 ----------
+const JUDGE_INTERVAL_MS = 10_000;   // 每 10 秒判定一次
+const CANDIDATE_NEEDED = 2;         // 连续 2 次候选 → 触发正式报警
+const COOLDOWN_MS = 5 * 60_000;     // 报警后冷却 5 分钟（期间不再重复触发）
+const ST_AVG_WINDOW_MS = 10_000;    // 判定用的 ST 平均窗口（最近 10 秒）
+let sensitivityOffset = 10;         // 用户敏感度偏移（滑块，默认 10）
+let judgeTimer = 0;
+let lastJudgeAt = 0;
+let candidateCount = 0;
+let cooldownUntil = 0;              // performance.now() 时间戳
+let lastAlarmAt = 0;
+
+// ---------- 推送 / 倒计时 / 无警告超时 状态 ----------
+const PUSHPLUS_TITLE = "宿舍睡眠守护";     // 系统通知与微信推送的统一标题
+const COUNTDOWN_MS = 10_000;               // 报警后 10 秒倒计时，超时自动发送
+const NO_WARNING_TIMEOUT_MS = 30 * 60_000; // 连续 30 分钟无可避免警告 → 自动停止
+let pushplusToken = "";
+let pushplusTopic = "";       // 群组编码：填了则推送给该群组所有成员（与 to 互斥，不会同时发送）
+let countdownTimer = 0;       // setInterval 句柄（每 200ms 刷新倒计时显示）
+let countdownDeadline = 0;    // performance.now() 时间戳
+let toastActive = false;      // 当前是否有报警提示条在显示
+let currentToastType = "";    // 当前提示条对应的噪音类型
+let isSending = false;        // 发送进行中（防止倒计时/点击竞态导致重复推送）
+let noWarnTimer = 0;          // setTimeout 句柄（30 分钟无警告自动停止）
+let noWarnDeadline = 0;       // performance.now() 时间戳，用于调试面板显示剩余
+
+// ---------- 阈值下限 / 百炼 API 配置 ----------
+const THRESHOLD_FLOOR = -40;                       // 动态阈值绝对下限（LUFS）：环境极静时阈值不低于此值，避免轻声误判
+const CAPTURE_SECONDS = 3;                         // 报警时抓取过去多少秒音频送去分类
+// 音频打标 captioner：异步接口，按业务空间路由（需 Workspace ID）
+const DASHSCOPE_MODEL = "qwen-audio-3.1-captioner";
+const POLL_INTERVAL_MS = 3000;   // 轮询间隔
+const POLL_TIMEOUT_MS = 120000;  // 轮询超时（2 分钟）
+// 前端抓音频编码规格：WAV / 16kHz 单声道，作为 file_url 的 Base64 Data URL
+const AUDIO_FORMAT = "wav";
+const TARGET_SAMPLE_RATE = 16000;
+let apiKey = "";
+let workspaceId = "";
+// 环形 PCM 缓冲：持续保留最近 CAPTURE_SECONDS 秒，供报警时截取
+let ringBuf = null, ringWrite = 0, ringSampleRate = 48000, recorderNode = null;
+
+const $ = (id) => document.getElementById(id);
+
+/* ---------- 数值工具 ---------- */
+const fmt = (v) => Number.isFinite(v) ? v.toFixed(1) : "−∞";
+
+/**
+ * 线性插值法计算升序数组的 p 分位（p ∈ [0,1]）。
+ * L90 = 被超过 90% 时间的响度（声学中常用作背景声估计），
+ * 等价于将样本升序排列后的 0.10 分位。
+ */
+function percentileAsc(sortedAsc, p) {
+  const n = sortedAsc.length;
+  if (n === 0) return -Infinity;
+  if (n === 1) return sortedAsc[0];
+  const idx = (n - 1) * p;
+  const lo = Math.floor(idx), hi = Math.ceil(idx);
+  const frac = idx - lo;
+  return sortedAsc[lo] * (1 - frac) + sortedAsc[hi] * frac;
+}
+
+function computeL90(values) {
+  const finite = values.filter(Number.isFinite).slice().sort((a, b) => a - b);
+  if (finite.length === 0) return -Infinity;
+  return percentileAsc(finite, 0.10);
+}
+
+/* ---------- SVG 图表 ---------- */
+const svg = $("chart");
+const NS = "http://www.w3.org/2000/svg";
+
+function el(name, attrs) {
+  const node = document.createElementNS(NS, name);
+  for (const k in attrs) node.setAttribute(k, attrs[k]);
+  return node;
+}
+
+// 一次性画好静态层（渐变、网格、坐标轴）
+function buildStaticLayer() {
+  svg.innerHTML = "";
+  const defs = el("defs");
+  defs.innerHTML = `
+    <linearGradient id="areaFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#9b8df0" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#9b8df0" stop-opacity="0"/>
+    </linearGradient>`;
+  svg.appendChild(defs);
+
+  // 横向网格 + Y 轴刻度
+  const yTicks = [0, -20, -40, -60, -80, -100];
+  for (const v of yTicks) {
+    const y = yToPx(v);
+    svg.appendChild(el("line", {
+      x1: plot.x0, x2: plot.x1, y1: y, y2: y,
+      stroke: "rgba(255,255,255,0.07)", "stroke-width": 1,
+    }));
+    const lbl = el("text", {
+      x: plot.x0 - 8, y: y + 4, "text-anchor": "end",
+      "font-size": 10, fill: "#9ca3af",
+    });
+    lbl.textContent = v;
+    svg.appendChild(lbl);
+  }
+  // X 轴刻度（相对时间，秒）
+  for (const sec of [0, -15, -30, -45, -60]) {
+    const x = plot.x0 + ((sec + 60) / 60) * (plot.x1 - plot.x0);
+    const lbl = el("text", {
+      x, y: plot.y1 + 18, "text-anchor": "middle",
+      "font-size": 10, fill: "#9ca3af",
+    });
+    lbl.textContent = sec === 0 ? "now" : `${sec}s`;
+    svg.appendChild(lbl);
+  }
+}
+
+function yToPx(lufs) {
+  const v = Number.isFinite(lufs)
+    ? Math.min(CHART_MAX, Math.max(CHART_MIN, lufs))
+    : CHART_MIN;
+  const norm = (v - CHART_MIN) / (CHART_MAX - CHART_MIN);
+  return plot.y1 - norm * (plot.y1 - plot.y0);
+}
+
+/** Catmull-Rom → 三次贝塞尔，曲线经过每个数据点，视觉更柔和 */
+function smoothPath(pts) {
+  const n = pts.length;
+  if (n === 0) return "";
+  if (n === 1) return `M ${pts[0].x.toFixed(2)} ${pts[0].y.toFixed(2)}`;
+  let d = `M ${pts[0].x.toFixed(2)} ${pts[0].y.toFixed(2)}`;
+  for (let i = 0; i < n - 1; i++) {
+    const p0 = pts[i - 1] || pts[i];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const p3 = pts[i + 2] || p2;
+    const c1x = p1.x + (p2.x - p0.x) / 6;
+    const c1y = p1.y + (p2.y - p0.y) / 6;
+    const c2x = p2.x - (p3.x - p1.x) / 6;
+    const c2y = p2.y - (p3.y - p1.y) / 6;
+    d += ` C ${c1x.toFixed(2)} ${c1y.toFixed(2)} ${c2x.toFixed(2)} ${c2y.toFixed(2)} ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`;
+  }
+  return d;
+}
+
+function drawChart(l90) {
+  // 移除动态层（保留静态层），用一个动态容器分组简化重建
+  let dyn = svg.querySelector("#dynamic");
+  if (dyn) dyn.remove();
+  dyn = el("g", { id: "dynamic" });
+
+  if (snapshots.length === 0) {
+    const t = el("text", {
+      x: (plot.x0 + plot.x1) / 2, y: (plot.y0 + plot.y1) / 2,
+      "text-anchor": "middle", "font-size": 13, fill: "#cbd5e1",
+    });
+    t.textContent = "等待数据…";
+    dyn.appendChild(t);
+    svg.appendChild(dyn);
+    return;
+  }
+
+  const newestT = snapshots[snapshots.length - 1].t;
+  const pts = snapshots.map((s) => ({
+    x: plot.x0 + (1 - (newestT - s.t) / WINDOW_MS) * (plot.x1 - plot.x0),
+    y: yToPx(s.lufs),
+  }));
+
+  const linePath = smoothPath(pts);
+
+  // 区域填充
+  if (pts.length >= 2) {
+    const area = linePath
+      + ` L ${pts[pts.length - 1].x.toFixed(2)} ${plot.y1}`
+      + ` L ${pts[0].x.toFixed(2)} ${plot.y1} Z`;
+    dyn.appendChild(el("path", { d: area, fill: "url(#areaFill)" }));
+  }
+
+  // 主线（柔和描边）
+  dyn.appendChild(el("path", {
+    d: linePath, fill: "none", stroke: "#9b8df0",
+    "stroke-width": 2.2, "stroke-linecap": "round", "stroke-linejoin": "round",
+  }));
+
+  // L90 参考虚线
+  if (Number.isFinite(l90)) {
+    const y = yToPx(l90);
+    dyn.appendChild(el("line", {
+      x1: plot.x0, x2: plot.x1, y1: y, y2: y,
+      stroke: "#f0b35a", "stroke-width": 1.4, "stroke-dasharray": "6 5",
+      opacity: 0.9,
+    }));
+    const lbl = el("text", {
+      x: plot.x1 - 4, y: y - 5, "text-anchor": "end",
+      "font-size": 10, fill: "#fcd34d", "font-weight": 600,
+    });
+    lbl.textContent = `L90 ${fmt(l90)}`;
+    dyn.appendChild(lbl);
+  }
+
+  // 最新点的高光
+  const last = pts[pts.length - 1];
+  dyn.appendChild(el("circle", {
+    cx: last.x.toFixed(2), cy: last.y.toFixed(2), r: 3.6,
+    fill: "#fff", stroke: "#9b8df0", "stroke-width": 2,
+  }));
+
+  svg.appendChild(dyn);
+}
+
+/* ---------- 输出（日志 + 控制台）---------- */
+function logLine(text) {
+  const node = $("log");
+  const lines = (node.textContent === "等待开始…" ? "" : node.textContent)
+    .split("\n").filter(Boolean);
+  lines.push(text);
+  if (lines.length > 24) lines.shift();
+  node.textContent = lines.join("\n");
+  console.log("[loudness]", text);
+}
+
+function hhmmssms() {
+  const d = new Date();
+  const p = (n, w = 2) => String(n).padStart(w, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
+}
+
+/* ---------- 核心：处理每个快照 ---------- */
+function handleSnapshot(snapshot) {
+  const now = performance.now();
+  const shortTerm = snapshot.shortTermLoudness;
+
+  snapshots.push({ t: now, lufs: shortTerm });
+
+  // 维护 60 s 滑动窗口：丢弃早于 60 s 前的快照
+  const cutoff = now - WINDOW_MS;
+  while (snapshots.length > 0 && snapshots[0].t < cutoff) snapshots.shift();
+
+  const values = snapshots.map((s) => s.lufs);
+  const l90 = computeL90(values);
+
+  // 更新 UI
+  $("momNum").textContent = fmt(snapshot.momentaryLoudness);
+  $("stNum").textContent = fmt(shortTerm);
+  $("l90Num").textContent = fmt(l90);
+  $("cntNum").textContent = String(snapshots.length);
+  drawChart(l90);
+  updateDebugPanel();
+
+  // 每 0.5 s 输出一次（worklet interval = 0.5，此处即每触发一次输出一次）
+  logLine(`${hhmmssms()}  M = ${fmt(snapshot.momentaryLoudness).padStart(6)} LUFS   ST = ${fmt(shortTerm).padStart(6)} LUFS   L90(60s) = ${fmt(l90).padStart(6)} LUFS   n = ${snapshots.length}`);
+}
+
+/* ---------- 判定逻辑 + AI 分类（Mock）+ 提醒卡片 ---------- */
+
+// 动态阈值 = 最近 60s 的 L90 + 用户敏感度偏移，并受绝对下限约束
+function currentL90() { return computeL90(snapshots.map((s) => s.lufs)); }
+function dynamicThreshold() {
+  const l90 = currentL90();
+  if (!Number.isFinite(l90)) return -Infinity;
+  // 绝对下限：环境极静时 L90 很低，阈值不能跟着无限走低，否则轻声（如 avgST=-56）会被误判为噪音
+  return Math.max(l90 + sensitivityOffset, THRESHOLD_FLOOR);
+}
+
+// 最近 ST_AVG_WINDOW_MS 内 Short-term Loudness 的平均值（仅取有限值）
+function recentShortTermAvg() {
+  const now = performance.now();
+  const recent = snapshots.filter((s) => s.t >= now - ST_AVG_WINDOW_MS && Number.isFinite(s.lufs));
+  if (recent.length === 0) return -Infinity;
+  return recent.reduce((a, s) => a + s.lufs, 0) / recent.length;
+}
+
+// 报警状态机：结构化枚举，避免用文案推断等级
+function alarmState() {
+  if (!isRunning) return "off";
+  const now = performance.now();
+  if (now < cooldownUntil) return "cooldown";
+  if (candidateCount >= CANDIDATE_NEEDED) return "alarm";
+  if (candidateCount > 0) return "candidate";
+  return "idle";
+}
+
+function judgeLog(text) {
+  const node = $("judgeLog");
+  const lines = (node.textContent === "等待开始…" ? "" : node.textContent)
+    .split("\n").filter(Boolean);
+  lines.push(`${hhmmssms()}  ${text}`);
+  if (lines.length > 30) lines.shift();
+  node.textContent = lines.join("\n");
+  console.log("[judge]", text);
+}
+
+function fmtMsLeft(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return "0s";
+  const s = Math.ceil(ms / 1000);
+  if (s < 60) return s + "s";
+  return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
+}
+
+// 实时刷新右侧调试面板
+function updateDebugPanel() {
+  const l90 = currentL90();
+  $("dbgL90").textContent = fmt(l90) + " LUFS";
+  $("dbgFloor").textContent = THRESHOLD_FLOOR + " LUFS";
+  $("dbgModel").textContent = DASHSCOPE_MODEL;
+  $("dbgThreshold").textContent = fmt(dynamicThreshold()) + " LUFS";
+  $("dbgCandidate").textContent = `${candidateCount} / ${CANDIDATE_NEEDED}`;
+
+  const now = performance.now();
+  if (isRunning && lastJudgeAt) {
+    const remain = JUDGE_INTERVAL_MS - (now - lastJudgeAt);
+    $("dbgNextJudge").textContent = remain > 0 ? fmtMsLeft(remain) : "判定中…";
+  } else {
+    $("dbgNextJudge").textContent = "—";
+  }
+  const cd = cooldownUntil - now;
+  $("dbgCooldown").textContent = cd > 0 ? fmtMsLeft(cd) : "—";
+
+  $("dbgMonitor").textContent = isRunning ? "监测中" : "未启动";
+  const pill = $("dbgAlarmPill");
+  const map = {
+    off: ["pill-off", "未启动"],
+    idle: ["pill-idle", "正常"],
+    candidate: ["pill-candidate", `候选 ${candidateCount}/${CANDIDATE_NEEDED}`],
+    alarm: ["pill-alarm", "已报警"],
+    cooldown: ["pill-cooldown", `冷却中 ${fmtMsLeft(cd)}`],
+  };
+  const [cls, txt] = map[alarmState()];
+  pill.className = "pill " + cls;
+  pill.textContent = txt;
+  $("dbgLastAlarm").textContent = lastAlarmAt ? new Date(lastAlarmAt).toLocaleTimeString() : "—";
+
+  // 无警告自动停止倒计时（仅监测中显示）
+  if (isRunning && noWarnDeadline) {
+    const left = noWarnDeadline - performance.now();
+    $("dbgNoWarn").textContent = left > 0 ? fmtMsLeft(left) + " 后自动停" : "即将停止";
+  } else {
+    $("dbgNoWarn").textContent = "—";
+  }
+}
+
+// 每 10 秒执行一次判定
+function runJudgment() {
+  lastJudgeAt = performance.now();
+  const now = lastJudgeAt;
+
+  // 冷却期内不再触发
+  if (now < cooldownUntil) { updateDebugPanel(); return; }
+
+  const avgST = recentShortTermAvg();
+  const thr = dynamicThreshold();
+  const isCandidate = Number.isFinite(avgST) && Number.isFinite(thr) && avgST > thr;
+
+  if (isCandidate) {
+    candidateCount++;
+    judgeLog(`候选事件 +1（avgST=${fmt(avgST)} > 阈值=${fmt(thr)}），连续 ${candidateCount}/${CANDIDATE_NEEDED}`);
+  } else {
+    if (candidateCount > 0) judgeLog(`未超标（avgST=${fmt(avgST)} ≤ 阈值=${fmt(thr)}），候选计数清零`);
+    candidateCount = 0;
+  }
+
+  if (candidateCount >= CANDIDATE_NEEDED) triggerAlarm(avgST, thr);
+  updateDebugPanel();
+}
+
+async function triggerAlarm(avgST, thr) {
+  // 已有提示条在处理中：冷却本应拦住新报警，这里双保险忽略重复触发
+  if (toastActive) {
+    judgeLog("已有报警提示条在显示，忽略本次触发");
+    return;
+  }
+  candidateCount = 0;
+  cooldownUntil = performance.now() + COOLDOWN_MS;
+  lastAlarmAt = Date.now();
+  judgeLog(`★ 正式报警：连续 ${CANDIDATE_NEEDED} 次候选（avgST=${fmt(avgST)} > 阈值=${fmt(thr)}），进入 ${COOLDOWN_MS / 60000} 分钟冷却`);
+  updateDebugPanel();
+
+  // 仅在正式报警时调用 AI 分类：抓取过去 3 秒音频 → WAV → Base64 Data URL → 百炼 API
+  let result;
+  try {
+    const samples = readRecentAudio(CAPTURE_SECONDS);
+    let audioDataUrl = null;
+    if (samples && samples.length > 0) {
+      // 重采样到 16kHz → WAV，确保真实采样率与 parameters.sample_rate 一致
+      const pcm16k = resampleLinear(samples, ringSampleRate, TARGET_SAMPLE_RATE);
+      const wav = encodeWAV(pcm16k, TARGET_SAMPLE_RATE);
+      audioDataUrl = `data:audio/${AUDIO_FORMAT};base64,` + arrayBufferToBase64(wav);
+      judgeLog(`已抓取过去 ${CAPTURE_SECONDS}s 音频（${(pcm16k.length / TARGET_SAMPLE_RATE).toFixed(1)}s @ ${TARGET_SAMPLE_RATE}Hz / ${(wav.byteLength / 1024).toFixed(0)}KB），调用 ${DASHSCOPE_MODEL}…`);
+    } else {
+      judgeLog("无音频缓冲数据，跳过分类");
+    }
+    result = await classifyNoise(audioDataUrl);
+    $("dbgApi").textContent = "成功";
+  } catch (e) {
+    console.error("[classify] error", e);
+    judgeLog(`分类失败：${e && e.message ? e.message : e}`);
+    $("dbgApi").textContent = "失败";
+    return;
+  }
+  judgeLog(`AI 分类结果：avoidable=${result.avoidable}, type=${result.type}`);
+
+  if (result.avoidable) {
+    // 命中可避免警告 → 重置 30 分钟无警告计时，并弹出非遮挡提示条（10 秒倒计时）
+    resetNoWarnTimer();
+    showToast(result.type);
+  } else {
+    // 不可避免：静默处理，仅控制台日志（不重置 30 分钟计时）
+    console.log("[classify] 不可避免噪音，静默处理：", result);
+    judgeLog("非可避免噪音，静默处理，不推送、不重置无警告计时");
+  }
+}
+
+// ---------- 音频抓取与编码 ----------
+// 从环形缓冲读出最近 seconds 秒的 PCM（按时间顺序）
+function readRecentAudio(seconds) {
+  if (!ringBuf) return null;
+  const n = Math.min(ringBuf.length, Math.max(1, Math.floor(seconds * ringSampleRate)));
+  const out = new Float32Array(n);
+  let start = (ringWrite - n + ringBuf.length) % ringBuf.length;
+  for (let i = 0; i < n; i++) out[i] = ringBuf[(start + i) % ringBuf.length];
+  return out;
+}
+// 线性重采样到目标采样率：保证 WAV 的真实采样率等于 parameters.sample_rate
+function resampleLinear(samples, fromRate, toRate) {
+  if (!samples || fromRate === toRate || toRate <= 0) return samples;
+  const ratio = fromRate / toRate;
+  const outLen = Math.max(1, Math.round(samples.length / ratio));
+  const out = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const srcIdx = i * ratio;
+    const i0 = Math.floor(srcIdx);
+    const i1 = Math.min(i0 + 1, samples.length - 1);
+    const frac = srcIdx - i0;
+    out[i] = samples[i0] * (1 - frac) + samples[i1] * frac;
+  }
+  return out;
+}
+function writeWavString(view, offset, str) {
+  for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+}
+// 编码为 16-bit 单声道 PCM WAV
+function encodeWAV(samples, sampleRate) {
+  const numCh = 1, bits = 16, blockAlign = numCh * (bits / 8);
+  const dataSize = samples.length * blockAlign;
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+  writeWavString(view, 0, "RIFF"); view.setUint32(4, 36 + dataSize, true);
+  writeWavString(view, 8, "WAVE"); writeWavString(view, 12, "fmt ");
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, numCh, true);
+  view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * blockAlign, true);
+  view.setUint16(32, blockAlign, true); view.setUint16(34, bits, true);
+  writeWavString(view, 36, "data"); view.setUint32(40, dataSize, true);
+  let off = 44;
+  for (let i = 0; i < samples.length; i++, off += 2) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+  }
+  return buffer;
+}
+function arrayBufferToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+// 从模型输出文本中抽取 JSON 对象（兼容被 markdown/解释包裹的情况）
+function extractJsonObject(text) {
+  if (!text) return null;
+  const t = text.trim();
+  try { return JSON.parse(t); } catch { /* 继续尝试正则抽取 */ }
+  const m = t.match(/\{[\s\S]*\}/);
+  if (m) { try { return JSON.parse(m[0]); } catch {} }
+  return null;
+}
+
+// ---------- captioner 标注结果 → avoidable / type ----------
+const AVOIDABLE_RULES = [
+  { type: "外放视频", keywords: ["视频", "短视频", "综艺", "影视", "电视剧", "电影", "直播", "节目", "video", "movie", "tv"] },
+  { type: "外放音乐", keywords: ["音乐", "歌曲", "伴奏", "bgm", "背景乐", "旋律", "music", "song"] },
+  { type: "机械键盘", keywords: ["键盘", "机械键盘", "打字", "敲击", "按键", "keyboard", "typing"] },
+  { type: "大声打电话", keywords: ["电话", "通话", "打电话", "手机", "语音通话", "开黑", "游戏语音", "连麦", "phone", "call"] },
+  { type: "游戏外放", keywords: ["游戏", "电竞", "游戏音效", "game", "gaming"] },
+];
+function parseCaptionerResult(annotation) {
+  // transcripts[].text 本身是一个 JSON 字符串，含 sound_segments / speech_segments / global.scene 等
+  const transcripts = annotation?.transcripts || [];
+  let parsed = {};
+  for (const t of transcripts) {
+    if (typeof t?.text === "string") {
+      try { parsed = JSON.parse(t.text); break; } catch { /* 换下一个声道 */ }
+    }
+  }
+  const soundTags = [];
+  for (const seg of (parsed.sound_segments || [])) {
+    if (Array.isArray(seg?.tag)) soundTags.push(...seg.tag);
+  }
+  const sceneDesc = parsed?.global?.scene?.description || "";
+  const sceneTopic = (parsed?.global?.scene?.topic || []).join(" ");
+  const sceneStyle = (parsed?.global?.scene?.style || []).join(" ");
+  const bgDesc = (parsed.background_segments || []).flatMap((b) => b?.description || []).join(" ");
+  const volumes = (parsed.speech_segments || []).map((s) => s?.para?.volume).filter(Boolean);
+  const speechModes = (parsed.speech_segments || []).map((s) => s?.para?.speech_mode).filter(Boolean);
+  const loud = volumes.some((v) => v === "偏大" || v === "高亢" || v === "短促");
+  const haystack = `${sceneDesc} ${sceneTopic} ${sceneStyle} ${soundTags.join(" ")} ${bgDesc}`.toLowerCase();
+  const tagPreview = soundTags.slice(0, 6).join("/") || "—";
+
+  for (const rule of AVOIDABLE_RULES) {
+    if (rule.keywords.some((kw) => haystack.includes(kw.toLowerCase()))) {
+      judgeLog(`打标解析：命中「${rule.type}」｜scene=${sceneDesc || "—"}｜标签=${tagPreview}｜音量=${volumes.join("/") || "—"}`);
+      return { avoidable: true, type: rule.type };
+    }
+  }
+  if (loud && speechModes.some((m) => m === "唱歌" || m === "说唱")) {
+    judgeLog(`打标解析：命中「大声唱歌」｜音量=${volumes.join("/")}`);
+    return { avoidable: true, type: "大声唱歌" };
+  }
+  const fallbackType = soundTags[0] || sceneDesc || "环境声";
+  judgeLog(`打标解析：未命中可避免规则｜scene=${sceneDesc || "—"}｜标签=${tagPreview} → 静默处理`);
+  return { avoidable: false, type: fallbackType.slice(0, 20) };
+}
+
+// 调用阿里云百炼音频打标（qwen-audio-3.1-captioner）：异步提交 → 轮询 → 下载结果 → 解析
+async function classifyNoise(audioDataUrl) {
+  if (!audioDataUrl) throw new Error("无音频数据可发送");
+  if (!apiKey) throw new Error("未设置 API_KEY，请在右侧“百炼 API”面板输入");
+  if (!workspaceId) throw new Error("未设置 Workspace ID，请在右侧“百炼 API”面板输入（业务空间 ID）");
+
+  // 走本地 Vite 代理（同源 /api/dashscope → 阿里云），规避浏览器 CORS；
+  // Workspace ID 通过 X-Workspace-Id 头传给代理，由代理拼出真实目标域名。
+  const base = "/api/dashscope";
+  const submitUrl = `${base}/api/v1/services/audio/asr/transcription`;
+  const authHeaders = { Authorization: `Bearer ${apiKey}`, "X-Workspace-Id": workspaceId };
+
+  // 1) 提交异步任务（X-DashScope-Async: enable）
+  const submitBody = {
+    model: DASHSCOPE_MODEL,
+    input: { file_url: audioDataUrl },       // Base64 Data URL，平台支持
+    parameters: { channel_id: [0] },         // 单声道
+  };
+  $("dbgApi").textContent = "提交中…";
+  judgeLog(`提交百炼打标：model=${DASHSCOPE_MODEL}, channel_id=[0], audio=${audioDataUrl.slice(0, 32)}...（${audioDataUrl.length} 字符）`);
+  const submitRes = await fetch(submitUrl, {
+    method: "POST",
+    headers: { ...authHeaders, "Content-Type": "application/json", "X-DashScope-Async": "enable" },
+    body: JSON.stringify(submitBody),
+  });
+  const submitRaw = await submitRes.text();
+  if (!submitRes.ok) throw new Error(`提交失败 HTTP ${submitRes.status}: ${submitRaw.slice(0, 200)}`);
+  const submitData = JSON.parse(submitRaw);
+  const taskId = submitData?.output?.task_id;
+  if (!taskId) throw new Error("提交响应未返回 task_id: " + submitRaw.slice(0, 200));
+  judgeLog(`任务已提交 task_id=${taskId}（${submitData?.output?.task_status}），开始轮询…`);
+
+  // 2) 轮询任务状态：PENDING/RUNNING 继续，SUCCEEDED 取结果，FAILED/CANCELED 报错
+  const pollUrl = `${base}/api/v1/tasks/${encodeURIComponent(taskId)}`;
+  const deadline = Date.now() + POLL_TIMEOUT_MS;
+  let finalPoll = null;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
+    $("dbgApi").textContent = "轮询中…";
+    const pollRes = await fetch(pollUrl, { headers: authHeaders });
+    const pollRaw = await pollRes.text();
+    if (!pollRes.ok) throw new Error(`轮询失败 HTTP ${pollRes.status}: ${pollRaw.slice(0, 200)}`);
+    const pollData = JSON.parse(pollRaw);
+    const status = pollData?.output?.task_status;
+    if (status === "SUCCEEDED") { finalPoll = pollData; break; }
+    if (status === "FAILED" || status === "CANCELED") {
+      throw new Error(`任务结束 status=${status}: ${pollRaw.slice(0, 200)}`);
+    }
+    judgeLog(`轮询 task_status=${status}…`);
+  }
+  if (!finalPoll) throw new Error(`轮询超时（${POLL_TIMEOUT_MS / 1000}s）未拿到结果`);
+
+  // 3) 下载标注结果文件（transcription_url 为签名 URL，24h 有效）
+  const transcriptionUrl = finalPoll?.output?.transcription_url;
+  if (!transcriptionUrl) throw new Error("任务成功但无 transcription_url: " + JSON.stringify(finalPoll.output).slice(0, 200));
+  judgeLog("任务成功，下载标注结果…");
+  // transcription_url 是阿里云签名 URL，浏览器直连也会 CORS，走代理代下载
+  const dlRes = await fetch(`/api/dashscope/__download?url=${encodeURIComponent(transcriptionUrl)}`);
+  const dlRaw = await dlRes.text();
+  if (!dlRes.ok) throw new Error(`下载结果失败 HTTP ${dlRes.status}: ${dlRaw.slice(0, 200)}`);
+  const annotation = JSON.parse(dlRaw);
+
+  // 4) 解析 captioner 输出 → avoidable / type
+  const result = parseCaptionerResult(annotation);
+  $("dbgApi").textContent = "成功";
+  return result;
+}
+
+// ---------- 温和提醒文案（推送到微信 / 系统通知共用）----------
+const REMINDER_COPY = {
+  "外放视频":   { emoji: "🎧", body: "夜深啦，你的短视频有点抢戏哦，戴个耳机好不好～室友的美梦也需要 KPI 的。" },
+  "外放音乐":   { emoji: "🎵", body: "音乐很带感呢～不过现在是睡眠时间，戴上耳机独自享受如何？" },
+  "大声外放":   { emoji: "📢", body: "声音穿透力有点强呢，要不要给耳朵也放个假，戴上耳机？" },
+  "机械键盘":   { emoji: "⌨️", body: "你的键盘在开 solo 演唱会呀～室友可能想给它买张门票，要不轻一点点？" },
+  "大声打电话": { emoji: "📞", body: "这通电话仿佛全场直播～戴上耳机，保留一点神秘感如何？" },
+  "游戏外放":   { emoji: "🎮", body: "团战很精彩，但夜深了～戴上耳机，别让技能音效打扰室友休息。" },
+  "大声唱歌":   { emoji: "🎤", body: "歌声很动听，不过深夜请小声一点哦，戴上耳机尽情 K 歌吧～" },
+};
+function copyFor(type) {
+  return REMINDER_COPY[type] || { emoji: "🔔", body: `检测到「${type}」，温柔提醒一下下～` };
+}
+
+/* ---------- 推送：PushPlus 微信（直连 → 代理回退）---------- */
+async function sendPushPlus(title, content) {
+  if (!pushplusToken) throw new Error("未设置 PushPlus Token");
+  // 基础字段；topic 与好友令牌 to 互斥，本应用只二选一：填了 topic 走群组推送，绝不附带 to
+  const payload = { token: pushplusToken, title, content, template: "txt" };
+  if (pushplusTopic) {
+    payload.topic = pushplusTopic;
+    judgeLog(`PushPlus 群组推送：topic=${pushplusTopic}`);
+  }
+  const body = JSON.stringify(payload);
+
+  // 1) 先尝试浏览器直连 PushPlus
+  try {
+    const r = await fetch("http://www.pushplus.plus/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || data.code !== 200) {
+      throw new Error(`HTTP ${r.status} code=${data?.code} ${data?.msg || ""}`.trim());
+    }
+    judgeLog("PushPlus 推送成功（直连）");
+    return { ok: true, via: "direct" };
+  } catch (directErr) {
+    judgeLog(`PushPlus 直连失败（${directErr?.message || directErr}），尝试本地代理回退…`);
+    // 2) 回退到 Vite 同源代理 /api/pushplus/send → http://www.pushplus.plus/send
+    const r2 = await fetch("/api/pushplus/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+    });
+    const data2 = await r2.json().catch(() => ({}));
+    if (!r2.ok || data2.code !== 200) {
+      throw new Error(`代理 HTTP ${r2.status} code=${data2?.code} ${data2?.msg || ""}`.trim());
+    }
+    judgeLog("PushPlus 推送成功（代理回退）");
+    return { ok: true, via: "proxy" };
+  }
+}
+
+/* ---------- 系统通知（Web Notification API）---------- */
+function sendSystemNotification(body, title = PUSHPLUS_TITLE) {
+  if (!("Notification" in window)) return false;
+  if (Notification.permission !== "granted") return false;
+  try {
+    const n = new Notification(title, { body, tag: "dorm-guard", silent: false });
+    // 5 秒后自动关闭，避免堆积
+    setTimeout(() => { try { n.close(); } catch {} }, 5000);
+    return true;
+  } catch (e) {
+    console.warn("[notification] failed", e);
+    return false;
+  }
+}
+
+/* ---------- 非遮挡式提示条 + 10 秒倒计时 ---------- */
+function showToast(type) {
+  const copy = copyFor(type);
+  currentToastType = type;
+  $("toastEmoji").textContent = copy.emoji;
+  $("toastTitle").textContent = `检测到可避免噪音：${type}`;
+  $("toastBody").textContent = copy.body;
+  $("toastStatus").textContent = "准备推送（10 秒后自动发送到微信）";
+  $("toastStatus").className = "toast-status";
+  $("toastSendBtn").disabled = false;
+  $("toastCancelBtn").disabled = false;
+  $("toastCountdown").textContent = String(Math.ceil(COUNTDOWN_MS / 1000));
+  $("alarmToast").hidden = false;
+  toastActive = true;
+  startCountdown();
+  judgeLog(`弹出提示条：${type}，10 秒倒计时开始`);
+}
+function hideToast() {
+  stopCountdown();
+  $("alarmToast").hidden = true;
+  toastActive = false;
+  currentToastType = "";
+}
+function startCountdown() {
+  stopCountdown();
+  countdownDeadline = performance.now() + COUNTDOWN_MS;
+  updateCountdownDisplay();
+  countdownTimer = setInterval(updateCountdownDisplay, 200);
+}
+function stopCountdown() {
+  if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = 0; }
+  countdownDeadline = 0;
+}
+function updateCountdownDisplay() {
+  if (!toastActive) { stopCountdown(); return; }
+  const remain = countdownDeadline - performance.now();
+  if (remain <= 0) {
+    stopCountdown();
+    autoSend(); // 倒计时归零 → 自动发送
+    return;
+  }
+  const secs = Math.ceil(remain / 1000);
+  $("toastCountdown").textContent = String(secs);
+  $("toastSub").textContent = `${secs} 秒后自动推送到微信…`;
+}
+
+// 发送（用户点击「立即发送」或倒计时自动触发）：系统通知 + PushPlus，完成后进入下一轮
+async function doSend() {
+  if (!toastActive || isSending) return;
+  isSending = true;
+  stopCountdown();
+  $("toastSendBtn").disabled = true;
+  $("toastCancelBtn").disabled = true;
+  $("toastStatus").textContent = "发送中…";
+  $("toastStatus").className = "toast-status sending";
+
+  const type = currentToastType;
+  const copy = copyFor(type);
+  const content = copy.body;
+
+  // 系统通知（标题统一为「宿舍睡眠守护」）
+  const notified = sendSystemNotification(content);
+  if (!notified && "Notification" in window && Notification.permission === "default") {
+    judgeLog("系统通知未授权，已跳过系统通知（仅微信推送）");
+  }
+
+  // PushPlus 微信推送
+  let pushOk = false, pushErr = "";
+  try {
+    await sendPushPlus(PUSHPLUS_TITLE, content);
+    pushOk = true;
+  } catch (e) {
+    pushErr = e && e.message ? e.message : String(e);
+    judgeLog(`PushPlus 推送失败：${pushErr}`);
+  }
+
+  if (pushOk) {
+    $("toastStatus").textContent = "✓ 已发送到微信";
+    $("toastStatus").className = "toast-status done";
+  } else {
+    $("toastStatus").textContent = "⚠ 推送失败：" + pushErr;
+    $("toastStatus").className = "toast-status error";
+  }
+  // 稍作停留让用户看到结果，然后清理并进入下一轮监测
+  setTimeout(finishAlarmCycle, pushOk ? 1000 : 2500);
+}
+function autoSend() {
+  judgeLog("10 秒倒计时结束，自动发送推送");
+  doSend();
+}
+function doCancel() {
+  if (!toastActive) return;
+  judgeLog("用户取消本次推送");
+  finishAlarmCycle();
+}
+// 清理提示条 + 重置判定计数，无缝进入下一轮（5 分钟冷却继续生效）
+function finishAlarmCycle() {
+  hideToast();
+  isSending = false;
+  candidateCount = 0;
+  judgeLog("提示条已清理，重置候选计数，进入下一轮监测（冷却期内不重复报警）");
+  updateDebugPanel();
+}
+
+/* ---------- 30 分钟无警告自动停止 ---------- */
+function resetNoWarnTimer() {
+  if (noWarnTimer) clearTimeout(noWarnTimer);
+  noWarnDeadline = performance.now() + NO_WARNING_TIMEOUT_MS;
+  noWarnTimer = setTimeout(triggerAutoStop, NO_WARNING_TIMEOUT_MS);
+  updateDebugPanel();
+}
+function clearNoWarnTimer() {
+  if (noWarnTimer) { clearTimeout(noWarnTimer); noWarnTimer = 0; }
+  noWarnDeadline = 0;
+}
+async function triggerAutoStop() {
+  judgeLog(`连续 ${NO_WARNING_TIMEOUT_MS / 60000} 分钟无可避免噪音警告，自动停止监测`);
+  await stop();
+  showAutoStopBanner("环境安静，已连续30分钟无噪音，自动停止监测");
+}
+function showAutoStopBanner(text) {
+  $("autoStopText").textContent = text;
+  $("autoStopBanner").hidden = false;
+}
+function hideAutoStopBanner() { $("autoStopBanner").hidden = true; }
+
+/* ---------- 生命周期 ---------- */
+async function start() {
+  try {
+    setStatus("正在请求麦克风…");
+    $("toggleBtn").disabled = true;
+    // 新会话：清掉上一次的自动停止横幅
+    hideAutoStopBanner();
+    // 在用户点击手势内请求系统通知权限（后续报警才能发系统通知）
+    if ("Notification" in window && Notification.permission === "default") {
+      try { Notification.requestPermission(); } catch {}
+    }
+
+    // 标准且高兼容的约束字段（非标准字段不依赖）；开关来自 UI
+    const deviceId = $("deviceSel").value;
+    const audioConstraints = {
+      echoCancellation: $("ecChk").checked,
+      noiseSuppression: $("nsChk").checked,
+      autoGainControl: $("agcChk").checked,
+      channelCount: 1,
+    };
+    if (deviceId) audioConstraints.deviceId = { exact: deviceId };
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
+
+    audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
+    if (audioContext.state === "suspended") await audioContext.resume();
+
+    await audioContext.audioWorklet.addModule(WORKLET_URL);
+
+    // 图谱：
+    //   source → preGain ──→ loudnessNode ──┐
+    //                     ↘ analyser ────────→ muteGain → destination
+    // 所有分支最终都连到 destination（经 muteGain 静音），保证整张图被持续处理。
+    sourceNode = new MediaStreamAudioSourceNode(audioContext, { mediaStream });
+    // 输入增益：放在源与 LoudnessNode 之间，放大微弱声音后再计量
+    preGainNode = new GainNode(audioContext, { gain: parseFloat($("gainSlider").value) });
+    // interval 决定 worklet 推送频率 = 0.5 s 一次
+    loudnessNode = new LoudnessNode(audioContext, { numberOfInputs: 1, interval: INTERVAL_SEC });
+    // 原始电平诊断：从 preGain 后分接一路 AnalyserNode，确认信号是否真的进入图
+    analyserNode = new AnalyserNode(audioContext, { fftSize: 1024 });
+    // 末级静音增益：监听关时 gain=0 避免啸叫；但仍连到 destination 以保持图运行
+    muteGainNode = new GainNode(audioContext, { gain: $("monitorChk").checked ? 1 : 0 });
+
+    sourceNode.connect(preGainNode);
+    preGainNode.connect(loudnessNode);
+    preGainNode.connect(analyserNode);       // 诊断分接
+    loudnessNode.connect(muteGainNode);
+    analyserNode.connect(muteGainNode);       // 确保 analyser 分支也被渲染
+    muteGainNode.connect(audioContext.destination);
+
+    // 音频抓取：ScriptProcessor 持续把 PCM 写入环形缓冲，报警时截取最近 3 秒
+    ringSampleRate = audioContext.sampleRate;
+    ringBuf = new Float32Array(Math.ceil(CAPTURE_SECONDS * ringSampleRate));
+    ringWrite = 0;
+    recorderNode = audioContext.createScriptProcessor(4096, 1, 1);
+    recorderNode.onaudioprocess = (e) => {
+      const input = e.inputBuffer.getChannelData(0);
+      e.outputBuffer.getChannelData(0).fill(0); // 不向外放输出任何声音
+      for (let i = 0; i < input.length; i++) {
+        ringBuf[ringWrite] = input[i];
+        ringWrite = (ringWrite + 1) % ringBuf.length;
+      }
+    };
+    preGainNode.connect(recorderNode);
+    recorderNode.connect(muteGainNode); // 接入 destination 渲染链，onaudioprocess 才会持续触发
+
+    loudnessNode.port.onmessage = (event) => {
+      const [input] = event.data;
+      const snapshot = LoudnessNode.from(input);
+      handleSnapshot(snapshot);
+    };
+
+    startLevelMeter();
+
+    // 授权后刷新设备列表（此时 label 才可见）
+    refreshDevices();
+
+    // 诊断：实际生效配置（以运行时结果为准，而非“我传了什么”）
+    const track = mediaStream.getAudioTracks()[0];
+    $("diag").textContent = JSON.stringify({
+      contextState: audioContext.state,
+      sampleRate: audioContext.sampleRate,
+      baseLatency: audioContext.baseLatency,
+      trackLabel: track.label,
+      trackSettings: track.getSettings(),
+      requestedConstraints: audioConstraints,
+      graph: "source → preGain → loudnessNode → muteGain → destination ; preGain → analyser → muteGain → destination",
+      connectedToDestination: true,
+    }, null, 2);
+
+    isRunning = true;
+    setStatus("● 监测中", true);
+    $("toggleBtn").textContent = "停止";
+    $("toggleBtn").classList.add("stop");
+
+    // 启动判定计时器：每 10s 判定一次；连续 2 次候选 → 报警；报警后冷却 5 分钟
+    candidateCount = 0; cooldownUntil = 0; lastAlarmAt = 0;
+    lastJudgeAt = performance.now();
+    judgeTimer = setInterval(runJudgment, JUDGE_INTERVAL_MS);
+    // 启动 30 分钟无警告自动停止计时（每次命中可避免警告会被重置）
+    resetNoWarnTimer();
+    judgeLog("开始监测：判定计时器已启动（每 10s 判定，连续 2 次候选触发报警，冷却 5 分钟）；连续 30 分钟无警告将自动停止");
+    updateDebugPanel();
+  } catch (err) {
+    console.error(err);
+    setStatus("出错：" + (err && err.message ? err.message : String(err)));
+    await cleanup();
+  } finally {
+    $("toggleBtn").disabled = false;
+  }
+}
+
+async function cleanup() {
+  isRunning = false;
+  if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+  if (judgeTimer) { clearInterval(judgeTimer); judgeTimer = 0; }
+  // 清理报警提示条 / 10 秒倒计时 / 30 分钟无警告计时，避免停止后残留
+  hideToast();
+  clearNoWarnTimer();
+  candidateCount = 0; cooldownUntil = 0; lastAlarmAt = 0; lastJudgeAt = 0;
+  for (const node of [sourceNode, preGainNode, loudnessNode, analyserNode, muteGainNode, recorderNode]) {
+    if (node) { try { node.disconnect(); } catch {} }
+  }
+  recorderNode = null; ringBuf = null; ringWrite = 0;
+  if (loudnessNode) { try { loudnessNode.port.onmessage = null; } catch {} }
+  if (mediaStream) {
+    // 释放轨道，避免再次开麦无声 / 资源泄漏
+    mediaStream.getTracks().forEach((t) => t.stop());
+  }
+  if (audioContext) {
+    try { await audioContext.close(); } catch {}
+  }
+  audioContext = sourceNode = loudnessNode = preGainNode = analyserNode = muteGainNode = mediaStream = null;
+  snapshots = [];
+  drawChart(-Infinity);
+  $("momNum").textContent = "—";
+  $("stNum").textContent = "—";
+  $("l90Num").textContent = "—";
+  $("cntNum").textContent = "0";
+  $("meterFill").style.width = "0%";
+  $("meterDb").textContent = "— dBFS";
+  updateDebugPanel();
+}
+
+async function stop() {
+  await cleanup();
+  setStatus("已停止");
+  $("toggleBtn").textContent = "开始监测";
+  $("toggleBtn").classList.remove("stop");
+}
+
+function setStatus(text, live = false) {
+  const node = $("status");
+  node.textContent = text;
+  node.classList.toggle("live", live);
+}
+
+/* ---------- 设备 / 电平诊断 ---------- */
+async function refreshDevices() {
+  try {
+    const devs = await navigator.mediaDevices.enumerateDevices();
+    const mics = devs.filter((d) => d.kind === "audioinput");
+    const sel = $("deviceSel");
+    const cur = sel.value;
+    sel.innerHTML = "";
+    mics.forEach((d, i) => {
+      const opt = document.createElement("option");
+      opt.value = d.deviceId;
+      opt.textContent = d.label || `麦克风 ${i + 1}（${d.deviceId.slice(0, 6)}…）`;
+      sel.appendChild(opt);
+    });
+    if (cur && [...sel.options].some((o) => o.value === cur)) sel.value = cur;
+  } catch {}
+}
+
+function startLevelMeter() {
+  const buf = new Float32Array(analyserNode.fftSize);
+  function tick() {
+    if (!isRunning || !analyserNode) return;
+    analyserNode.getFloatTimeDomainData(buf);
+    let sum = 0;
+    for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+    const rms = Math.sqrt(sum / buf.length);
+    const db = rms > 0 ? 20 * Math.log10(rms) : -Infinity;
+    const pct = Number.isFinite(db) ? Math.max(0, Math.min(100, db + 100)) : 0;
+    $("meterFill").style.width = pct + "%";
+    $("meterDb").textContent = Number.isFinite(db) ? db.toFixed(1) + " dBFS" : "−∞ dBFS";
+    rafId = requestAnimationFrame(tick);
+  }
+  rafId = requestAnimationFrame(tick);
+}
+
+/* ---------- 初始化 ---------- */
+buildStaticLayer();
+drawChart(-Infinity);
+refreshDevices();
+updateDebugPanel();
+
+$("toggleBtn").addEventListener("click", () => {
+  if (isRunning) stop();
+  else start();
+});
+
+// 运行中调节输入增益：实时生效
+$("gainSlider").addEventListener("input", (e) => {
+  const v = parseFloat(e.target.value);
+  $("gainVal").textContent = v.toFixed(1);
+  if (preGainNode) preGainNode.gain.value = v;
+});
+// 运行中切换监听：实时生效（开启可能产生啸叫）
+$("monitorChk").addEventListener("change", (e) => {
+  if (muteGainNode) muteGainNode.gain.value = e.target.checked ? 1 : 0;
+});
+// 切换设备 / 回声消除 / 降噪 / 自动增益：需重启采集链路
+let restarting = false;
+async function needsRestart() {
+  if (restarting || !isRunning) return;
+  restarting = true;
+  try { await stop(); await start(); } finally { restarting = false; }
+}
+$("deviceSel").addEventListener("change", needsRestart);
+$("ecChk").addEventListener("change", needsRestart);
+$("nsChk").addEventListener("change", needsRestart);
+$("agcChk").addEventListener("change", needsRestart);
+
+// 百炼 API_KEY / Workspace ID / PushPlus Token / 群组编码：手动输入，持久化到 localStorage（仅保存在本地浏览器）
+{
+  const savedKey = localStorage.getItem("dashscope_api_key") || "";
+  if (savedKey) { apiKey = savedKey; $("apiKeyInput").value = savedKey; }
+  const savedWs = localStorage.getItem("dashscope_workspace_id") || "";
+  if (savedWs) { workspaceId = savedWs; $("wsIdInput").value = savedWs; }
+  const savedToken = localStorage.getItem("pushplus_token") || "";
+  if (savedToken) { pushplusToken = savedToken; $("pushTokenInput").value = savedToken; }
+  const savedTopic = localStorage.getItem("pushplus_topic") || "";
+  if (savedTopic) { pushplusTopic = savedTopic; $("pushTopicInput").value = savedTopic; }
+}
+$("pushTokenInput").addEventListener("input", (e) => {
+  pushplusToken = e.target.value.trim();
+  localStorage.setItem("pushplus_token", pushplusToken);
+});
+$("pushTopicInput").addEventListener("input", (e) => {
+  pushplusTopic = e.target.value.trim();
+  localStorage.setItem("pushplus_topic", pushplusTopic);
+});
+// 测试推送按钮：先发系统通知，再发 PushPlus（直连失败自动走代理）
+$("pushTestBtn").addEventListener("click", async () => {
+  $("pushTestBtn").disabled = true;
+  $("pushTestStatus").textContent = "测试中…";
+  sendSystemNotification("这是一条测试通知，来自「宿舍睡眠守护」。");
+  try {
+    await sendPushPlus(PUSHPLUS_TITLE, "这是一条测试推送，来自「宿舍睡眠守护」。");
+    $("pushTestStatus").textContent = "✓ 测试推送成功";
+  } catch (e) {
+    $("pushTestStatus").textContent = "失败：" + (e && e.message ? e.message : e);
+  } finally {
+    $("pushTestBtn").disabled = false;
+  }
+});
+$("apiKeyInput").addEventListener("input", (e) => {
+  apiKey = e.target.value.trim();
+  localStorage.setItem("dashscope_api_key", apiKey);
+});
+$("wsIdInput").addEventListener("input", (e) => {
+  workspaceId = e.target.value.trim();
+  localStorage.setItem("dashscope_workspace_id", workspaceId);
+});
+
+// 敏感度偏移：实时改变动态阈值
+$("sensSlider").addEventListener("input", (e) => {
+  sensitivityOffset = parseInt(e.target.value, 10);
+  $("sensVal").textContent = String(sensitivityOffset);
+  updateDebugPanel();
+});
+// 报警提示条：立即发送 / 取消（10 秒倒计时归零会自动走 doSend）
+$("toastSendBtn").addEventListener("click", doSend);
+$("toastCancelBtn").addEventListener("click", doCancel);
+// 自动停止横幅：可手动关闭
+$("autoStopClose").addEventListener("click", hideAutoStopBanner);
+// Esc 关闭当前提示条（等同取消）
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && toastActive) doCancel();
+});
+
+// 页面关闭/切走时释放麦克风
+window.addEventListener("beforeunload", cleanup);
+</script>
+</body>
+</html>

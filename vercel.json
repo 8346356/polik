@@ -1,0 +1,16 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "framework": "vite",
+  "rewrites": [
+    {
+      "source": "/api/dashscope/:path*",
+      "destination": "/api/proxy-dashscope?orig=/:path"
+    },
+    {
+      "source": "/api/pushplus/:path*",
+      "destination": "http://www.pushplus.plus/:path*"
+    }
+  ]
+}

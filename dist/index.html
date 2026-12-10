@@ -1,0 +1,534 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>麦克风响度监测 · Short-term Loudness + L90 滑动窗口</title>
+
+<style>
+  :root {
+    /* 夜间睡眠主题：柔和深色 + 困意紫 */
+    --bg: #0c0f1f;
+    --bg-top: #151938;
+    --card: rgba(30, 34, 64, 0.62);
+    --card-solid: #1a1f3d;
+    --ink: #e8ebf7;
+    --muted: #9aa3c7;
+    --line: rgba(255, 255, 255, 0.09);
+    --accent: #9b8df0;
+    --accent-strong: #7c6cf0;
+    --accent-soft: #c3baf7;
+    --l90: #f0b35a;
+    --ok: #5dd6a8;
+    --warn: #f0b35a;
+    --danger: #f28ba0;
+    --shadow: 0 12px 44px rgba(0, 0, 0, 0.5);
+    --radius: 16px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", Roboto, Helvetica, Arial, sans-serif;
+    background:
+      radial-gradient(1200px 500px at 18% -8%, rgba(124, 108, 240, 0.20), transparent 60%),
+      radial-gradient(900px 520px at 100% 0%, rgba(93, 214, 168, 0.08), transparent 55%),
+      linear-gradient(180deg, var(--bg-top) 0%, var(--bg) 380px);
+    background-attachment: fixed;
+    color: var(--ink);
+    min-height: 100vh;
+  }
+  .wrap {
+    max-width: 1340px;
+    margin: 0 auto;
+    padding: 30px 24px 56px;
+  }
+  /* 左右两大块：Grid 分列；左列 minmax(0,1fr) 防止内容撑破列宽导致覆盖右列 */
+  .layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 360px;
+    gap: 22px;
+    align-items: start;
+    margin-top: 22px;
+  }
+  .main-col {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .main-col .card { margin-top: 0; }
+  /* 右侧面板：sticky 但自身限高 + 内部滚动，绝不撑破页面、绝不遮挡左列 */
+  .debug-panel {
+    position: sticky;
+    top: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    max-height: calc(100vh - 40px);
+    overflow-y: auto;
+    padding-right: 4px;
+    min-width: 0;
+  }
+  .debug-panel .card { margin: 0; padding: 16px 18px; }
+  .debug-panel h3 { margin: 0 0 10px; font-size: 14px; }
+  .dbg-row {
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 13px; color: var(--muted); padding: 5px 0;
+    border-bottom: 1px dashed rgba(255, 255, 255, 0.08);
+  }
+  .dbg-row:last-child { border-bottom: none; }
+  .dbg-row b { color: var(--ink); font-variant-numeric: tabular-nums; font-weight: 600; }
+  .dbg-slider { flex-direction: column; align-items: stretch; gap: 6px; margin: 6px 0 10px; }
+  .dbg-slider input[type="range"] { width: 100%; }
+  .dbg-slider input[type="password"],
+  .dbg-slider input[type="text"] {
+    width: 100%; box-sizing: border-box; padding: 7px 9px;
+    border: 1px solid var(--line); border-radius: 8px;
+    background: rgba(255, 255, 255, 0.04);
+    font-size: 12px; font-family: inherit; color: var(--ink);
+  }
+
+  /* 密码框 + 内置「小眼睛」显隐切换 */
+  .pw-field { position: relative; display: block; }
+  .pw-field input { padding-right: 34px !important; }
+  .pw-toggle {
+    position: absolute; right: 5px; top: 50%; transform: translateY(-50%);
+    width: 24px; height: 24px; padding: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: transparent; border: none; border-radius: 6px;
+    color: var(--muted); cursor: pointer;
+    transition: color .15s ease, background .15s ease;
+  }
+  .pw-toggle:hover { color: var(--ink); background: rgba(255,255,255,0.08); }
+  .pw-toggle svg { width: 16px; height: 16px; }
+  .pw-toggle .eye-off { display: none; }
+  .pw-toggle.is-visible .eye-open { display: none; }
+  .pw-toggle.is-visible .eye-off { display: inline; }
+
+  /* 演示模式：顶部低调开关 + 隐藏冗长日志 */
+  .header-top { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  .demo-toggle {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; color: var(--muted); cursor: pointer;
+    user-select: none; opacity: 0.65; transition: opacity .15s ease;
+    white-space: nowrap;
+  }
+  .demo-toggle:hover { opacity: 1; }
+  .demo-toggle input { width: 13px; height: 13px; accent-color: var(--accent); cursor: pointer; margin: 0; }
+  body.demo-mode .card.log,
+  body.demo-mode #diagCard { display: none; }
+
+  .pill {
+    display: inline-block; padding: 3px 10px; border-radius: 999px;
+    font-size: 12px; font-weight: 600;
+  }
+  .pill-idle { background: rgba(255,255,255,0.08); color: var(--muted); }
+  .pill-candidate { background: rgba(240,179,90,0.18); color: var(--warn); }
+  .pill-alarm { background: rgba(242,139,160,0.18); color: var(--danger); }
+  .pill-cooldown { background: rgba(155,141,240,0.18); color: var(--accent-soft); }
+  .pill-live { background: rgba(93,214,168,0.16); color: var(--ok); }
+  .pill-off { background: rgba(255,255,255,0.05); color: #7c84a8; }
+
+  /* 通用按钮配色（toast 用） */
+  .btn-primary { background: var(--accent-strong); color: #fff; }
+  .btn-primary:hover { background: var(--accent); }
+  .btn-ghost { background: rgba(255,255,255,0.08); color: var(--ink); }
+  .btn-ghost:hover { background: rgba(255,255,255,0.16); }
+
+  /* 非遮挡式报警悬浮提示条：固定在右下角，绝不居中遮挡波形图 */
+  .alarm-toast {
+    position: fixed; right: 22px; bottom: 22px; z-index: 40;
+    width: 340px; max-width: calc(100vw - 44px);
+    background: linear-gradient(180deg, rgba(34, 39, 82, 0.97) 0%, rgba(24, 28, 60, 0.97) 100%);
+    border: 1px solid rgba(155, 141, 240, 0.4);
+    border-radius: 16px; padding: 16px 18px 14px;
+    box-shadow: 0 18px 50px rgba(0, 0, 0, 0.55);
+    backdrop-filter: blur(8px);
+    animation: slideUp .3s cubic-bezier(.2,.9,.3,1.1);
+  }
+  .alarm-toast[hidden] { display: none; }
+  .toast-head { display: flex; align-items: center; gap: 10px; }
+  .toast-emoji { font-size: 26px; line-height: 1; }
+  .toast-titles { flex: 1; min-width: 0; }
+  .toast-title { font-size: 14.5px; font-weight: 700; color: var(--ink); }
+  .toast-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  .toast-countdown {
+    min-width: 30px; height: 30px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(242, 139, 160, 0.18); color: var(--danger);
+    font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+  .toast-body {
+    font-size: 13px; color: var(--muted); line-height: 1.6;
+    margin: 9px 0 10px;
+  }
+  .toast-status {
+    font-size: 12px; padding: 6px 10px; border-radius: 8px;
+    background: rgba(255,255,255,0.05); color: var(--muted);
+    margin-bottom: 10px; min-height: 16px;
+  }
+  .toast-status.sending { color: var(--accent-soft); background: rgba(155,141,240,0.14); }
+  .toast-status.done { color: var(--ok); background: rgba(93,214,168,0.14); }
+  .toast-status.error { color: var(--danger); background: rgba(242,139,160,0.14); }
+  .toast-actions { display: flex; gap: 8px; justify-content: flex-end; }
+  .toast-actions button { padding: 7px 14px; font-size: 12.5px; }
+
+  /* 顶部自动停止提示横幅（非遮挡） */
+  .auto-stop-banner {
+    position: fixed; top: 16px; left: 50%; transform: translateX(-50%); z-index: 45;
+    max-width: calc(100vw - 40px);
+    background: linear-gradient(180deg, rgba(93,214,168,0.22), rgba(30,34,64,0.96));
+    border: 1px solid rgba(93,214,168,0.4);
+    color: var(--ink); font-size: 13px;
+    padding: 10px 38px 10px 16px; border-radius: 12px;
+    box-shadow: 0 10px 30px rgba(0,0,0,0.4);
+    animation: slideDown .3s ease;
+  }
+  .auto-stop-banner[hidden] { display: none; }
+  .banner-close {
+    position: absolute; top: 6px; right: 8px; width: 24px; height: 24px;
+    padding: 0; background: transparent; color: var(--muted);
+    border: none; border-radius: 50%; font-size: 16px; line-height: 1; cursor: pointer;
+  }
+  .banner-close:hover { background: rgba(255,255,255,0.1); color: var(--ink); }
+
+  .push-test { margin-top: 8px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .push-test button { padding: 6px 12px; font-size: 12px; }
+  .push-test .push-test-status { font-size: 11.5px; color: var(--muted); }
+
+  @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes slideUp { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: translateY(0); } }
+  @keyframes slideDown { from { opacity: 0; transform: translate(-50%, -12px); } to { opacity: 1; transform: translate(-50%, 0); } }
+  header h1 {
+    font-size: 26px;
+    margin: 0 0 6px;
+    letter-spacing: 0.5px;
+  }
+  header p {
+    margin: 0;
+    color: var(--muted);
+    font-size: 14px;
+  }
+  .card {
+    background: var(--card);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    margin-top: 20px;
+    padding: 20px 22px;
+  }
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  button {
+    font: inherit;
+    font-weight: 600;
+    padding: 10px 20px;
+    border: none;
+    border-radius: 10px;
+    background: var(--accent);
+    color: #fff;
+    cursor: pointer;
+    transition: background .15s ease, transform .05s ease;
+  }
+  button:hover { background: var(--accent-strong); }
+  button:active { transform: translateY(1px); }
+  button.stop { background: var(--danger); }
+  button.stop:hover { background: #e06a82; }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  #status { color: var(--muted); font-size: 14px; }
+  #status.live { color: var(--ok); font-weight: 600; }
+
+  .metrics {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 16px;
+  }
+  .controls {
+    flex-wrap: wrap;
+    row-gap: 10px;
+  }
+  .ctrl {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .ctrl select { font: inherit; padding: 4px 6px; border-radius: 8px; border: 1px solid var(--line); background: var(--card-solid); color: var(--ink); }
+  .ctrl input[type="range"] { width: 140px; }
+  .meter-card { padding: 14px 22px; }
+  .meter {
+    height: 22px;
+    background: rgba(255, 255, 255, 0.07);
+    border-radius: 999px;
+    overflow: hidden;
+    position: relative;
+  }
+  .meter-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, #10b981, #f59e0b 60%, #ef4444 92%);
+    transition: width .06s linear;
+  }
+  .meter-meta {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 6px;
+    font-variant-numeric: tabular-nums;
+  }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.5; }
+  .metric {
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 14px 16px;
+  }
+  .metric label {
+    display: block;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 6px;
+  }
+  .value {
+    font-size: 30px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: .3px;
+  }
+  .unit { font-size: 14px; font-weight: 500; color: var(--muted); margin-left: 4px; }
+
+  .chart-wrap { padding-bottom: 8px; }
+  .chart-wrap svg { width: 100%; height: 320px; display: block; }
+  .legend {
+    display: flex;
+    gap: 18px;
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 8px;
+  }
+  .legend .swatch {
+    display: inline-block;
+    width: 14px; height: 3px;
+    border-radius: 2px;
+    vertical-align: middle;
+    margin-right: 6px;
+  }
+
+  details { color: var(--muted); font-size: 13px; }
+  summary { cursor: pointer; user-select: none; }
+  pre {
+    margin: 10px 0 0;
+    background: #0a0d1c;
+    color: #cdd3ee;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 12px 14px;
+    font-size: 12.5px;
+    line-height: 1.6;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    /* 长行（base64/URL）强制断行，避免撑破 grid 列宽造成覆盖 */
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    font-family: "JetBrains Mono", "Fira Code", Consolas, monospace;
+  }
+  .log h3 { margin: 0 0 8px; font-size: 14px; color: var(--ink); }
+  /* 日志面板：固定 60vh 高度 + 纵向内部滚动，内容再多也不撑大页面 */
+  .log pre,
+  #judgeLog {
+    height: 60vh;
+    max-height: 60vh;
+    overflow-y: auto;
+  }
+  #diag { max-height: 260px; overflow: auto; }
+  @media (max-width: 980px) {
+    .layout { grid-template-columns: 1fr; }
+    .debug-panel {
+      position: static;
+      max-height: none;
+      overflow: visible;
+    }
+    .log pre,
+    #judgeLog { height: 45vh; max-height: 45vh; }
+  }
+  @media (max-width: 700px) {
+    .metrics { grid-template-columns: 1fr; }
+    .value { font-size: 24px; }
+  }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "loudness-worklet": "https://cdn.jsdelivr.net/npm/loudness-worklet/+esm"
+  }
+}
+</script>
+  <script type="module" crossorigin src="/polik/assets/index-ubMSVLWZ.js"></script>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="header-top">
+        <h1>麦克风响度监测</h1>
+        <label class="demo-toggle" title="隐藏长串日志，录屏画面更干净">
+          <input id="demoModeChk" type="checkbox" /> 演示模式
+        </label>
+      </div>
+      <p>基于 <code>loudness-worklet</code>（ITU-R BS.1770-5）· Short-term Loudness 每 0.5 s 输出 · 最近 60 s 响度快照的 L90 滑动窗口</p>
+    </header>
+
+    <div class="layout">
+      <div class="main-col">
+    <section class="card controls">
+      <button id="toggleBtn">开始监测</button>
+      <span id="status">未启动</span>
+      <label class="ctrl">设备
+        <select id="deviceSel"><option value="">默认麦克风</option></select>
+      </label>
+      <label class="ctrl">输入增益 <span id="gainVal">1.0</span>×
+        <input id="gainSlider" type="range" min="0" max="20" step="0.1" value="1" />
+      </label>
+      <label class="ctrl"><input id="ecChk" type="checkbox" checked />回声消除</label>
+      <label class="ctrl"><input id="nsChk" type="checkbox" checked />降噪</label>
+      <label class="ctrl"><input id="agcChk" type="checkbox" checked />自动增益</label>
+      <label class="ctrl"><input id="monitorChk" type="checkbox" />监听自己（可能啸叫）</label>
+    </section>
+
+    <section class="card meter-card">
+      <div class="meter"><div id="meterFill" class="meter-fill"></div></div>
+      <div class="meter-meta">
+        <span>原始输入电平（AnalyserNode RMS，经输入增益后）</span>
+        <span id="meterDb">— dBFS</span>
+      </div>
+      <p class="hint">诊断：对着麦克风说话，若这条电平条不动 → 信号没进来（选错设备 / 系统静音 / 浏览器没拿到正确的麦）；若电平条动但 LUFS 不动 → 调大“输入增益”或关闭“自动增益 / 降噪”后重启。</p>
+    </section>
+
+    <section class="card">
+      <div class="metrics">
+        <div class="metric">
+          <label>Momentary Loudness（400 ms，快）</label>
+          <div class="value"><span id="momNum">—</span><span class="unit">LUFS</span></div>
+        </div>
+        <div class="metric">
+          <label>Short-term Loudness（3 s）</label>
+          <div class="value"><span id="stNum">—</span><span class="unit">LUFS</span></div>
+        </div>
+        <div class="metric">
+          <label>L90（最近 60 s 滑动窗口）</label>
+          <div class="value"><span id="l90Num">—</span><span class="unit">LUFS</span></div>
+        </div>
+        <div class="metric">
+          <label>窗口内快照数</label>
+          <div class="value"><span id="cntNum">0</span><span class="unit">/ 120</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card chart-wrap">
+      <svg id="chart" viewBox="0 0 800 320" preserveAspectRatio="none" aria-label="最近 60 秒短窗响度趋势"></svg>
+      <div class="legend">
+        <span><span class="swatch" style="background:var(--accent)"></span>Short-term Loudness（3 s 窗）</span>
+        <span><span class="swatch" style="background:var(--l90)"></span>L90（被超过 90% 时间的响度 ≈ 背景声）</span>
+      </div>
+    </section>
+
+    <section class="card log">
+      <h3>实时输出（每 0.5 s 一条）</h3>
+      <pre id="log">等待开始…</pre>
+    </section>
+
+    <section class="card" id="diagCard">
+      <details>
+        <summary>麦克风实际生效配置（track.getSettings()，仅标准约束字段）</summary>
+        <pre id="diag">—</pre>
+      </details>
+    </section>
+      </div><!-- /.main-col -->
+
+      <aside class="debug-panel">
+        <div class="card dbg">
+          <h3>百炼 API</h3>
+          <label class="ctrl dbg-slider">API_KEY
+            <input id="apiKeyInput" type="password" placeholder="sk-..." autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="ctrl dbg-slider">Workspace ID
+            <input id="wsIdInput" type="password" placeholder="业务空间 ID（华北2北京）" autocomplete="off" spellcheck="false" />
+          </label>
+          <div class="dbg-row"><span>模型</span><b id="dbgModel">—</b></div>
+          <div class="dbg-row"><span>分类调用</span><b id="dbgApi">未调用</b></div>
+        </div>
+        <div class="card dbg">
+          <h3>推送通知（PushPlus）</h3>
+          <label class="ctrl dbg-slider">PushPlus Token
+            <input id="pushTokenInput" type="password" placeholder="在 pushplus.plus 获取的 token" autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="ctrl dbg-slider">群组编码（topic，可选）
+            <input id="pushTopicInput" type="password" placeholder="群组编码，填了则推送给全组成员" autocomplete="off" spellcheck="false" />
+          </label>
+          <div class="push-test">
+            <button id="pushTestBtn" type="button">测试推送</button>
+            <span id="pushTestStatus" class="push-test-status">未测试</span>
+          </div>
+          <div class="hint" style="margin-top:8px">报警时 10 秒内未操作将自动推送到微信；填了「群组编码」会推送给该群组所有成员（topic 与好友令牌 to 互斥，不会同时发送）；先尝试直连，被 CORS 拦截时自动走本地代理 <code>/api/pushplus</code>。</div>
+        </div>
+        <div class="card dbg">
+          <h3>状态显示</h3>
+          <div class="dbg-row"><span>监测</span><b id="dbgMonitor">未启动</b></div>
+          <div class="dbg-row"><span>报警状态</span><span id="dbgAlarmPill" class="pill pill-off">正常</span></div>
+          <div class="dbg-row"><span>最近报警</span><b id="dbgLastAlarm">—</b></div>
+          <div class="dbg-row"><span>无警告计时</span><b id="dbgNoWarn">—</b></div>
+        </div>
+        <div class="card dbg">
+          <h3>判定参数</h3>
+          <label class="ctrl dbg-slider">敏感度偏移 <span id="sensVal">10</span> LU
+            <input id="sensSlider" type="range" min="0" max="30" step="1" value="10" />
+          </label>
+          <div class="dbg-row"><span>动态阈值 max(L90+偏移, 下限)</span><b id="dbgThreshold">— LUFS</b></div>
+          <div class="dbg-row"><span>阈值下限 (Floor)</span><b id="dbgFloor">— LUFS</b></div>
+          <div class="dbg-row"><span>当前 L90</span><b id="dbgL90">— LUFS</b></div>
+          <div class="dbg-row"><span>候选事件</span><b id="dbgCandidate">0 / 2</b></div>
+          <div class="dbg-row"><span>距下次判定</span><b id="dbgNextJudge">—</b></div>
+          <div class="dbg-row"><span>冷却剩余</span><b id="dbgCooldown">—</b></div>
+        </div>
+        <div class="card dbg">
+          <h3>判定日志</h3>
+          <pre id="judgeLog">等待开始…</pre>
+        </div>
+      </aside>
+    </div><!-- /.layout -->
+
+    <!-- 非遮挡式报警悬浮提示条：右下角，不遮挡主波形图 -->
+    <div id="alarmToast" class="alarm-toast" hidden>
+      <div class="toast-head">
+        <span class="toast-emoji" id="toastEmoji">🔔</span>
+        <div class="toast-titles">
+          <div class="toast-title" id="toastTitle">检测到可避免噪音</div>
+          <div class="toast-sub" id="toastSub">10 秒后自动推送…</div>
+        </div>
+        <span class="toast-countdown" id="toastCountdown">10</span>
+      </div>
+      <div class="toast-body" id="toastBody">—</div>
+      <div class="toast-status" id="toastStatus">准备推送</div>
+      <div class="toast-actions">
+        <button id="toastCancelBtn" class="btn-ghost" type="button">取消</button>
+        <button id="toastSendBtn" class="btn-primary" type="button">立即发送</button>
+      </div>
+    </div>
+
+    <!-- 30 分钟无警告自动停止：顶部非遮挡横幅 -->
+    <div id="autoStopBanner" class="auto-stop-banner" hidden>
+      <button id="autoStopClose" class="banner-close" type="button" aria-label="关闭">×</button>
+      <span id="autoStopText">环境安静，已连续30分钟无噪音，自动停止监测</span>
+    </div>
+
+</body>
+</html>

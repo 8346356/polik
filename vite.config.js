@@ -47,6 +47,9 @@ function dashscopeDownloadProxy() {
 }
 
 module.exports = defineConfig({
+  // 部署到 GitHub Pages 用户仓库 polik → 站点路径为 https://<用户名>.github.io/polik/
+  // 所有构建产物静态资源都以 /polik/ 为前缀，避免线上 404。
+  base: "/polik/",
   resolve: {
     alias: {
       // index.html 通过 importmap 从 CDN 加载 loudness-worklet（裸模块）。

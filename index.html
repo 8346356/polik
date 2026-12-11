@@ -217,6 +217,20 @@
     color: var(--muted);
     font-size: 14px;
   }
+  /* 纯静态托管说明：明显但不遮挡主界面 */
+  .static-notice {
+    display: flex; align-items: baseline; gap: 10px;
+    margin-top: 18px; padding: 11px 16px;
+    border: 1px solid rgba(240, 179, 90, 0.38);
+    border-left: 3px solid rgba(240, 179, 90, 0.85);
+    background: rgba(240, 179, 90, 0.10);
+    border-radius: 10px;
+    color: #f3d8ad; font-size: 13px; line-height: 1.65;
+  }
+  .static-notice strong {
+    flex-shrink: 0; color: #ffd79a; font-size: 12px;
+    letter-spacing: 1px;
+  }
   .card {
     background: var(--card);
     backdrop-filter: blur(10px);
@@ -383,6 +397,11 @@
       </div>
       <p>基于 <code>loudness-worklet</code>（ITU-R BS.1770-5）· Short-term Loudness 每 0.5 s 输出 · 最近 60 s 响度快照的 L90 滑动窗口</p>
     </header>
+
+    <div class="static-notice" role="note">
+      <strong>说明</strong>
+      <span>因纯静态托管环境限制，线上仅展示 UI 与交互；完整的大模型与推送功能请在演示视频中查看。</span>
+    </div>
 
     <div class="layout">
       <div class="main-col">
@@ -581,6 +600,7 @@ let currentToastType = "";    // 当前提示条对应的噪音类型
 let isSending = false;        // 发送进行中（防止倒计时/点击竞态导致重复推送）
 let noWarnTimer = 0;          // setTimeout 句柄（30 分钟无警告自动停止）
 let noWarnDeadline = 0;       // performance.now() 时间戳，用于调试面板显示剩余
+let finishTimer = 0;          // setTimeout 句柄（发送结果停留后清理提示条）
 
 // ---------- 阈值下限 / 百炼 API 配置 ----------
 const THRESHOLD_FLOOR = -40;                       // 动态阈值绝对下限（LUFS）：环境极静时阈值不低于此值，避免轻声误判
@@ -961,6 +981,8 @@ async function triggerAlarm(avgST, thr) {
       judgeLog("无音频缓冲数据，跳过分类");
     }
     result = await classifyNoise(audioDataUrl);
+    // 分类可能耗时数十秒：若期间用户已停止监测，丢弃结果，避免停止后又弹出报警
+    if (!isRunning) { judgeLog("监测已停止，丢弃本次分类结果"); return; }
     $("dbgApi").textContent = "成功";
   } catch (e) {
     console.error("[classify] error", e);
@@ -1182,7 +1204,8 @@ async function sendPushPlus(title, content) {
   const payload = { token: pushplusToken, title, content, template: "txt" };
   if (pushplusTopic) {
     payload.topic = pushplusTopic;
-    judgeLog(`PushPlus 群组推送：topic=${pushplusTopic}`);
+    // 日志中不回显真实群组编码，避免演示/录屏时泄露
+    judgeLog("PushPlus 群组推送：已附加 topic（群组编码已隐藏）");
   }
   const body = JSON.stringify(payload);
 
@@ -1250,6 +1273,7 @@ function showToast(type) {
 }
 function hideToast() {
   stopCountdown();
+  if (finishTimer) { clearTimeout(finishTimer); finishTimer = 0; }
   $("alarmToast").hidden = true;
   toastActive = false;
   currentToastType = "";
@@ -1315,7 +1339,8 @@ async function doSend() {
     $("toastStatus").className = "toast-status error";
   }
   // 稍作停留让用户看到结果，然后清理并进入下一轮监测
-  setTimeout(finishAlarmCycle, pushOk ? 1000 : 2500);
+  if (finishTimer) clearTimeout(finishTimer);
+  finishTimer = setTimeout(finishAlarmCycle, pushOk ? 1000 : 2500);
 }
 function autoSend() {
   judgeLog("10 秒倒计时结束，自动发送推送");
@@ -1337,6 +1362,8 @@ function finishAlarmCycle() {
 
 /* ---------- 30 分钟无警告自动停止 ---------- */
 function resetNoWarnTimer() {
+  // 已停止监测时不再重启计时，避免停止后仍残留一个 30 分钟定时器
+  if (!isRunning) return;
   if (noWarnTimer) clearTimeout(noWarnTimer);
   noWarnDeadline = performance.now() + NO_WARNING_TIMEOUT_MS;
   noWarnTimer = setTimeout(triggerAutoStop, NO_WARNING_TIMEOUT_MS);
@@ -1472,9 +1499,11 @@ async function cleanup() {
   isRunning = false;
   if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
   if (judgeTimer) { clearInterval(judgeTimer); judgeTimer = 0; }
-  // 清理报警提示条 / 10 秒倒计时 / 30 分钟无警告计时，避免停止后残留
+  // 清理报警提示条 / 10 秒倒计时 / 30 分钟无警告计时 / 发送结果的延时清理
+  if (finishTimer) { clearTimeout(finishTimer); finishTimer = 0; }
   hideToast();
   clearNoWarnTimer();
+  isSending = false;
   candidateCount = 0; cooldownUntil = 0; lastAlarmAt = 0; lastJudgeAt = 0;
   for (const node of [sourceNode, preGainNode, loudnessNode, analyserNode, muteGainNode, recorderNode]) {
     if (node) { try { node.disconnect(); } catch {} }

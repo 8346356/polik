@@ -69,8 +69,25 @@ export default async function handler(req: Request): Promise<Response> {
     const dlTarget = url.searchParams.get("url");
     if (!dlTarget) return new Response("missing url parameter", { status: 400 });
 
+    // SSRF 防护：只允许 https + 阿里云域名，防止被当成任意内网/外部请求的跳板
+    let dlUrl: URL;
     try {
-      const dlRes = await fetch(dlTarget, { redirect: "follow" });
+      dlUrl = new URL(dlTarget);
+    } catch {
+      return new Response("invalid url parameter", { status: 400 });
+    }
+    const host = dlUrl.hostname.toLowerCase();
+    const allowedHost =
+      host === "aliyuncs.com" ||
+      host.endsWith(".aliyuncs.com") ||
+      host === "aliyun.com" ||
+      host.endsWith(".aliyun.com");
+    if (dlUrl.protocol !== "https:" || !allowedHost) {
+      return new Response("url not allowed", { status: 403 });
+    }
+
+    try {
+      const dlRes = await fetch(dlUrl.toString(), { redirect: "follow" });
       const outHeaders = new Headers();
       outHeaders.set("Content-Type", dlRes.headers.get("content-type") || "application/octet-stream");
       const len = dlRes.headers.get("content-length");
